@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <title>مافیا آنلاین</title>
+  <meta name="description" content="بازی گروهی مافیا به زبان فارسی؛ میز بسازید، با نام میز وارد شوید و نقش مخفی دریافت کنید.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">م</div>
+      <div>
+        <strong>مافیا آنلاین</strong>
+        <small>میز خصوصی، نقش مخفی، بازی زنده</small>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="conn" class="pill">در حال اتصال…</span>
+      <span id="who" class="pill">مهمان</span>
+      <button id="logoutBtn" class="ghost small hide">خروج از حساب</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="lobby">
+      <div class="hero">
+        <h1>شب که می‌شود، <span>شهر</span> خاموش است</h1>
+        <p>میز بسازید، نام میز را به دوستانتان بدهید، و هر کس با مرورگر خودش وارد شود.</p>
+      </div>
+
+      <div class="card" style="margin-bottom:18px">
+        <h2>حساب کاربری</h2>
+        <p class="muted">می‌توانید مهمان بازی کنید، یا حساب بسازید تا نام و آمار بردهایتان ذخیره شود.</p>
+        <div id="authGuest">
+          <div class="grid-2">
+            <div>
+              <div class="field">
+                <label for="regUser">ساخت حساب</label>
+                <input id="regUser" maxlength="20" placeholder="نام کاربری">
+              </div>
+              <div class="field">
+                <input id="regPass" type="password" maxlength="64" placeholder="رمز عبور (حداقل ۶ حرف)">
+              </div>
+              <div class="field">
+                <input id="regDisplay" maxlength="20" placeholder="نام نمایشی در بازی">
+              </div>
+              <button id="regBtn" class="wine">ثبت‌نام</button>
+            </div>
+            <div>
+              <div class="field">
+                <label for="logUser">ورود به حساب</label>
+                <input id="logUser" maxlength="20" placeholder="نام کاربری">
+              </div>
+              <div class="field">
+                <input id="logPass" type="password" maxlength="64" placeholder="رمز عبور">
+              </div>
+              <button id="logBtn">ورود</button>
+            </div>
+          </div>
+        </div>
+        <div id="authIn" class="hide">
+          <div id="acctInfo" class="muted"></div>
+        </div>
+        <hr class="sep">
+        <div class="grid-2">
+          <div class="field">
+            <label for="nm">نام شما سر میز</label>
+            <input id="nm" maxlength="20" placeholder="مثلاً سارا">
+          </div>
+          <div class="field">
+            <label>&nbsp;</label>
+            <button id="sv" class="ghost">ذخیره نام</button>
+          </div>
+        </div>
+        <div id="netHint" class="muted"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>ساخت میز جدید</h2>
+          <div class="field">
+            <label for="tn">نام میز</label>
+            <input id="tn" maxlength="30" placeholder="مثلاً شب جمعه">
+          </div>
+          <div class="field">
+            <label for="tm">ظرفیت</label>
+            <select id="tm"></select>
+          </div>
+          <label class="check"><input type="checkbox" id="autoStart" checked> با پر شدن میز، نقش‌ها خودکار پخش و قفل شوند</label>
+          <button id="mk" class="wine">ساخت میز و ورود به‌عنوان گرداننده</button>
+          <p class="muted">نام میز را برای بازیکن‌ها بفرستید. هر کس با همان نام وارد می‌شود. چند میز می‌تواند هم‌زمان بازی کند. ظرفیت از ۴ تا ۲۰ نفر است.</p>
+        </div>
+
+        <div class="card">
+          <h2>ورود با نام میز</h2>
+          <div class="field">
+            <label for="jt">نام میز را وارد کنید</label>
+            <input id="jt" maxlength="30" placeholder="همان نامی که گرداننده ساخته">
+          </div>
+          <button id="jb">ورود به بازی</button>
+          <p class="muted">همان نامی را بنویسید که گرداننده ساخته است. بعد از شروع، نقش تصادفی می‌گیرید و دیگر عوض نمی‌شود.</p>
+        </div>
+      </div>
+
+      <h2 class="section-title" style="margin-top:28px">میزهای باز</h2>
+      <div id="tables" class="tables"><div class="muted">در حال بارگذاری میزها…</div></div>
+    </section>
+
+    <section id="room" class="hide">
+      <div class="room-head">
+        <div>
+          <button id="bk" class="ghost small">بازگشت به لابی</button>
+          <h2 id="rt"></h2>
+          <div id="rmeta" class="muted"></div>
+        </div>
+        <div class="share-box">
+          <code id="shareName"></code>
+          <button id="copyName" class="ghost small">کپی نام میز</button>
+        </div>
+      </div>
+      <div id="stage" class="stage"></div>
+      <div id="rb"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hide"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
