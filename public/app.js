@@ -717,6 +717,7 @@ function renderRoom() {
       <button id="vc" class="${inCall ? 'ghost' : 'wine'}" ${!mediaSecure() && !inCall ? 'disabled' : ''}>${inCall ? 'خروج از تماس' : 'ورود با وب‌کم و صدا'}</button>
       ${inCall ? `<button id="togMic" class="${wantMic ? '' : 'ghost'}">${wantMic ? 'میکروفون روشن' : 'میکروفون خاموش'}</button>
       <button id="togCam" class="${wantCam ? '' : 'ghost'}">${wantCam ? 'دوربین روشن' : 'دوربین خاموش'}</button>
+      <button id="unlockSound" class="ghost">فعال‌سازی بلندگو</button>
       <button id="reconnectAv" class="ghost">اتصال مجدد صوت</button>` : ''}
     </div>
     ${inCall ? `<div class="mic-meter"><i id="micLevel"></i></div>
@@ -763,6 +764,16 @@ function bindRoom() {
   on('vc', () => (inCall ? mediaOff() : mediaOn()));
   on('togMic', () => { wantMic = !wantMic; applyMedia(); publishMedia(); renderRoom(); renderStage(); });
   on('togCam', () => { wantCam = !wantCam; applyMedia(); publishMedia(); renderRoom(); renderStage(); });
+  on('unlockSound', () => {
+    unlockAudio();
+    Object.values(relayAudioQueue).forEach((slot) => {
+      if (!slot || !slot.player) return;
+      slot.player.muted = false;
+      slot.player.volume = 1;
+      slot.player.play().catch(() => {});
+    });
+    toast('بلندگو فعال شد. اگر باز نمی‌شنوی، یک‌بار از تماس خارج و دوباره وارد شو.');
+  });
   on('reconnectAv', () => {
     for (const id in peers) {
       try { peers[id].pc.close(); } catch (e) {}
@@ -1079,13 +1090,6 @@ function peerHasLiveVideo(peer) {
   return !!(live && ok);
 }
 
-function peerHasLiveAudio(peer) {
-  if (!peer || !peer.stream || !peer.au) return false;
-  const live = peer.stream.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted);
-  const ok = peer.pc && (peer.pc.connectionState === 'connected' || peer.pc.iceConnectionState === 'connected' || peer.pc.iceConnectionState === 'completed');
-  return !!(live && ok && !peer.au.paused && !peer.au.muted);
-}
-
 function allPeersWebRtcVideoReady() {
   const list = Object.values(peers);
   if (!list.length) return false;
@@ -1270,8 +1274,13 @@ function onRelayPacket(msg) {
     return;
   }
   if (msg.kind === 'audio') {
-    if (!table.media.hear[msg.from]) return;
-    if (peerHasLiveAudio(peers[msg.from])) return;
+    // صدا فقط از رله؛ برای میزبان همیشه پخش کن مگر صریحاً قطع شده باشد
+    const hearMap = (table.media && table.media.hear) || {};
+    const allowed = table.youAreHost
+      ? hearMap[msg.from] !== false
+      : hearMap[msg.from] === true;
+    if (!allowed) return;
+    unlockAudio();
     const bin = atob(msg.data);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -1360,20 +1369,21 @@ function applyMedia() {
     media.getVideoTracks().forEach((t) => { t.enabled = !!(inCall && wantCam && policy.canShow !== false); });
   }
   for (const id in peers) {
-    const hear = !!policy.hear[id];
+    const hear = policy.hear[id] !== false && (table.youAreHost || policy.hear[id] === true || table.phase !== 'playing');
     const tile = document.querySelector(`[data-pid="${CSS.escape(id)}"] video`);
     if (tile) {
-      tile.muted = !hear;
-      tile.volume = hear ? 1 : 0;
+      // تصویر از WebRTC/رله؛ صدا فقط از رله تا دوبل نشود
+      tile.muted = true;
+      tile.volume = 0;
     }
     if (peers[id].au) {
-      peers[id].au.muted = !hear;
-      peers[id].au.volume = hear ? 1 : 0;
-      if (hear) peers[id].au.play().catch(() => {});
+      peers[id].au.muted = true;
+      peers[id].au.volume = 0;
     }
     if (relayAudioQueue[id] && relayAudioQueue[id].player) {
       relayAudioQueue[id].player.muted = !hear;
       relayAudioQueue[id].player.volume = hear ? 1 : 0;
+      if (hear) relayAudioQueue[id].player.play().catch(() => {});
     }
   }
 }
