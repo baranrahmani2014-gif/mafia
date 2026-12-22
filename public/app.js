@@ -27,10 +27,13 @@ let toastTimer, tickTimer;
 let inCall = false, wantCam = true, wantMic = true, media = null, peers = {};
 let micMeter = null, micRaf = 0;
 let relayRecorder = null, relayVideoTimer = 0, relayCanvas = null;
+let relayAudioLoop = 0, relayAudioStop = false;
 let sfxOn = true;
 let lastFxKey = '';
 let chatDraft = '';
 const remoteAudio = {};
+const relayAudioQueue = {};
+let audioUnlockCtx = null;
 try { sfxOn = localStorage.getItem('mf_sfx') !== '0'; } catch (e) {}
 const ICE_SERVERS = [
   { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
@@ -1016,11 +1019,12 @@ async function mediaOn() {
   }
   wantMic = true;
   inCall = true;
+  unlockAudio();
   publishMedia();
   startMicMeter();
   startRelay();
   send({ t: 'sig', data: { f: me.id, k: 'h' } });
-  toast('وارد تماس شدی. تصویر خودت باید دیده شود؛ بقیه هم باید همین دکمه را بزنند.');
+  toast('وارد تماس شدی. همه باید «ورود با وب‌کم و صدا» را بزنند و Allow میکروفون را بدهند.');
   if (table) {
     renderRoom();
     renderStage();
@@ -1039,6 +1043,12 @@ function mediaOff() {
   Object.keys(remoteAudio).forEach((id) => {
     try { remoteAudio[id].pause(); } catch (e) {}
     delete remoteAudio[id];
+  });
+  Object.keys(relayAudioQueue).forEach((id) => {
+    const slot = relayAudioQueue[id];
+    try { slot.player.pause(); } catch (e) {}
+    (slot.q || []).forEach((u) => URL.revokeObjectURL(u));
+    delete relayAudioQueue[id];
   });
   if (media) media.getTracks().forEach((t) => t.stop());
   media = null;
@@ -1069,39 +1079,125 @@ function peerHasLiveVideo(peer) {
   return !!(live && ok);
 }
 
-function allPeersWebRtcReady() {
+function peerHasLiveAudio(peer) {
+  if (!peer || !peer.stream || !peer.au) return false;
+  const live = peer.stream.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted);
+  const ok = peer.pc && (peer.pc.connectionState === 'connected' || peer.pc.iceConnectionState === 'connected' || peer.pc.iceConnectionState === 'completed');
+  return !!(live && ok && !peer.au.paused && !peer.au.muted);
+}
+
+function allPeersWebRtcVideoReady() {
   const list = Object.values(peers);
   if (!list.length) return false;
-  return list.every((p) => p.pc && (p.pc.connectionState === 'connected' || p.pc.iceConnectionState === 'connected' || p.pc.iceConnectionState === 'completed'));
+  return list.every((p) => peerHasLiveVideo(p));
+}
+
+function unlockAudio() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioUnlockCtx) audioUnlockCtx = new Ctx();
+    if (audioUnlockCtx.state === 'suspended') audioUnlockCtx.resume().catch(() => {});
+    const a = new Audio();
+    a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    a.play().catch(() => {});
+  } catch (e) {}
+}
+
+function enqueueRelayAudio(from, blob) {
+  if (!relayAudioQueue[from]) {
+    relayAudioQueue[from] = { player: new Audio(), q: [], busy: false };
+    relayAudioQueue[from].player.autoplay = true;
+  }
+  const slot = relayAudioQueue[from];
+  if (slot.q.length > 8) {
+    const drop = slot.q.shift();
+    if (drop) URL.revokeObjectURL(drop);
+  }
+  slot.q.push(URL.createObjectURL(blob));
+  const pump = () => {
+    if (slot.busy) return;
+    if (!slot.q.length) return;
+    slot.busy = true;
+    const url = slot.q.shift();
+    slot.player.onended = () => {
+      URL.revokeObjectURL(url);
+      slot.busy = false;
+      pump();
+    };
+    slot.player.onerror = () => {
+      URL.revokeObjectURL(url);
+      slot.busy = false;
+      pump();
+    };
+    slot.player.src = url;
+    slot.player.play().catch(() => {
+      URL.revokeObjectURL(url);
+      slot.busy = false;
+      pump();
+    });
+  };
+  pump();
+}
+
+function recordAudioSlice(ms) {
+  return new Promise((resolve) => {
+    if (!inCall || !media || !wantMic) return resolve();
+    const tracks = media.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (!tracks.length) return resolve();
+    const policy = table && table.media ? table.media : { canSpeak: true };
+    if (policy.canSpeak === false) return resolve();
+    if (ws && ws.readyState === 1 && ws.bufferedAmount > 250000) return resolve();
+    const stream = new MediaStream(tracks);
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+        : (MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : ''));
+    let rec;
+    try {
+      rec = mime
+        ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 })
+        : new MediaRecorder(stream);
+    } catch (e) {
+      return resolve();
+    }
+    const chunks = [];
+    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    rec.onstop = async () => {
+      try {
+        if (!chunks.length || !inCall || !wantMic) return;
+        const blob = new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' });
+        if (blob.size < 80) return;
+        const data = await blobToBase64(blob);
+        if (data) send({ t: 'av', kind: 'audio', mime: blob.type || 'audio/webm', data });
+      } catch (e) {}
+      finally { resolve(); }
+    };
+    try {
+      rec.start();
+      setTimeout(() => {
+        try { if (rec.state !== 'inactive') rec.stop(); } catch (e) { resolve(); }
+      }, ms);
+    } catch (e) {
+      resolve();
+    }
+  });
 }
 
 function startRelay() {
   stopRelay();
   if (!media || !inCall) return;
-  const audioTracks = media.getAudioTracks();
-  if (audioTracks.length) {
-    const audioStream = new MediaStream(audioTracks);
-    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
-    try {
-      relayRecorder = mime ? new MediaRecorder(audioStream, { mimeType: mime, audioBitsPerSecond: 24000 }) : new MediaRecorder(audioStream);
-      relayRecorder.ondataavailable = async (ev) => {
-        if (!inCall || !wantMic || !ev.data || !ev.data.size) return;
-        if (allPeersWebRtcReady()) return;
-        const policy = table && table.media ? table.media : { canSpeak: true };
-        if (policy.canSpeak === false) return;
-        if (ws && ws.readyState === 1 && ws.bufferedAmount > 200000) return;
-        try {
-          const data = await blobToBase64(ev.data);
-          if (data) send({ t: 'av', kind: 'audio', mime: ev.data.type || mime || 'audio/webm', data });
-        } catch (e) {}
-      };
-      relayRecorder.start(180);
-    } catch (e) {
-      toast('ضبط صدا برای ارسال ممکن نشد.');
+  unlockAudio();
+  relayAudioStop = false;
+  const runAudio = async () => {
+    const my = ++relayAudioLoop;
+    while (!relayAudioStop && my === relayAudioLoop && inCall) {
+      await recordAudioSlice(320);
+      await new Promise((r) => setTimeout(r, 40));
     }
-  }
+  };
+  runAudio();
+
   relayCanvas = document.createElement('canvas');
   relayCanvas.width = 128;
   relayCanvas.height = 96;
@@ -1114,7 +1210,7 @@ function startRelay() {
     if (!wantCam || !media || videoBusy) return;
     const now = performance.now();
     if (now - lastVideoSent < 55) return;
-    if (allPeersWebRtcReady()) return;
+    if (allPeersWebRtcVideoReady()) return;
     if (ws && ws.readyState === 1 && ws.bufferedAmount > 160000) return;
     const policy = table && table.media ? table.media : { canShow: true };
     if (policy.canShow === false) return;
@@ -1144,6 +1240,8 @@ function startRelay() {
 }
 
 function stopRelay() {
+  relayAudioStop = true;
+  relayAudioLoop++;
   if (relayRecorder) {
     try { if (relayRecorder.state !== 'inactive') relayRecorder.stop(); } catch (e) {}
     relayRecorder = null;
@@ -1159,7 +1257,6 @@ function onRelayPacket(msg) {
   if (!table || !table.media) return;
   if (msg.kind === 'video') {
     if (!table.media.see[msg.from]) return;
-    // اگر WebRTC زنده است، اسلاید JPEG را روی ویدیو نگذار — همان کندی قبلی بود
     if (peerHasLiveVideo(peers[msg.from])) return;
     const tile = document.querySelector(`[data-pid="${CSS.escape(msg.from)}"]`);
     if (!tile) return;
@@ -1174,22 +1271,12 @@ function onRelayPacket(msg) {
   }
   if (msg.kind === 'audio') {
     if (!table.media.hear[msg.from]) return;
+    if (peerHasLiveAudio(peers[msg.from])) return;
     const bin = atob(msg.data);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const blob = new Blob([bytes], { type: msg.mime || 'audio/webm' });
-    const url = URL.createObjectURL(blob);
-    let player = remoteAudio[msg.from];
-    if (!player) {
-      player = new Audio();
-      player.autoplay = true;
-      remoteAudio[msg.from] = player;
-    }
-    const prev = player.src;
-    player.onended = () => URL.revokeObjectURL(url);
-    player.src = url;
-    player.play().catch(() => {});
-    if (prev && prev.startsWith('blob:')) setTimeout(() => URL.revokeObjectURL(prev), 2000);
+    enqueueRelayAudio(msg.from, blob);
   }
 }
 
@@ -1283,6 +1370,10 @@ function applyMedia() {
       peers[id].au.muted = !hear;
       peers[id].au.volume = hear ? 1 : 0;
       if (hear) peers[id].au.play().catch(() => {});
+    }
+    if (relayAudioQueue[id] && relayAudioQueue[id].player) {
+      relayAudioQueue[id].player.muted = !hear;
+      relayAudioQueue[id].player.volume = hear ? 1 : 0;
     }
   }
 }
