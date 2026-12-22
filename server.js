@@ -1484,7 +1484,14 @@ function handle(client, msg) {
       const policy = mediaPolicy(table, c.id);
       if (msg.kind === 'audio' && !policy.hear[client.id]) continue;
       if (msg.kind === 'video' && !policy.see[client.id]) continue;
-      send(c.ws, { t: 'av', kind: msg.kind, data: msg.data, from: client.id, mime: msg.mime || '' });
+      send(c.ws, {
+        t: 'av',
+        kind: msg.kind,
+        data: msg.data,
+        from: client.id,
+        mime: msg.mime || '',
+        rate: msg.rate || 0,
+      });
     }
   }
 }
