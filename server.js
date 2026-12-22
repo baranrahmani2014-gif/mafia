@@ -16,7 +16,7 @@ const {
   aliveList
 } = require('./gameLogic');
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
 const TABLES_FILE = path.join(DATA_DIR, 'tables.json');
