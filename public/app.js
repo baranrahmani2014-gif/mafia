@@ -372,7 +372,7 @@ function renderStage() {
       tile = document.createElement('div');
       tile.className = 'tile';
       tile.dataset.pid = p.id;
-      tile.innerHTML = `<video playsinline autoplay ${p.id === me.id ? 'muted' : ''}></video>
+      tile.innerHTML = `<video playsinline autoplay muted></video>
         <img class="relay-cam" alt="">
         <div class="sleep-label">شهر خواب است</div>
         <div class="tile-meta"><span class="tile-name"></span><span class="tile-flags"></span></div>`;
@@ -380,6 +380,8 @@ function renderStage() {
     }
     const video = tile.querySelector('video');
     const img = tile.querySelector('.relay-cam');
+    video.muted = true;
+    video.volume = 0;
     tile.classList.toggle('me', p.id === me.id);
     tile.classList.toggle('speak', speakerId === p.id);
     tile.classList.toggle('dead', !p.host && table.phase === 'playing' && p.alive === false);
@@ -395,11 +397,17 @@ function renderStage() {
     if (speakerId === p.id) flags.push('صحبت');
     tile.querySelector('.tile-flags').innerHTML = flags.map((f) => `<span class="badge">${esc(f)}</span>`).join('');
     if (p.id === me.id && media) {
-      if (video.srcObject !== media) video.srcObject = media;
-      video.style.display = 'block';
-      img.style.display = 'none';
+      const vt = media.getVideoTracks()[0];
+      if (vt) {
+        const cur = video.srcObject && video.srcObject.getVideoTracks()[0];
+        if (cur !== vt) video.srcObject = new MediaStream([vt]);
+        video.style.display = 'block';
+        img.style.display = 'none';
+      }
     } else if (peerHasLiveVideo(peers[p.id]) || (peers[p.id] && peers[p.id].stream && peers[p.id].stream.getVideoTracks().length)) {
-      if (video.srcObject !== peers[p.id].stream) video.srcObject = peers[p.id].stream;
+      const vt = peers[p.id].stream.getVideoTracks()[0];
+      const cur = video.srcObject && video.srcObject.getVideoTracks()[0];
+      if (vt && cur !== vt) video.srcObject = new MediaStream([vt]);
       video.style.display = 'block';
       img.style.display = 'none';
     } else if (img.dataset.hasFrame === '1') {
@@ -1006,10 +1014,17 @@ async function mediaOn() {
     toast(mediaErrorText({ name: 'SecurityError' }));
     return;
   }
+  const audioOpts = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1
+  };
   const attempts = [
-    { audio: true, video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
-    { audio: true, video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
-    { audio: true, video: true },
+    { audio: audioOpts, video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
+    { audio: audioOpts, video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
+    { audio: audioOpts, video: true },
+    { audio: audioOpts, video: false },
     { audio: true, video: false }
   ];
   let lastErr = null;
@@ -1064,10 +1079,7 @@ function mediaOff() {
     (slot.q || []).forEach((u) => URL.revokeObjectURL(u));
     delete relayAudioQueue[id];
   });
-  Object.keys(pcmPlay).forEach((id) => {
-    try { if (pcmPlay[id].gain) pcmPlay[id].gain.disconnect(); } catch (e) {}
-    delete pcmPlay[id];
-  });
+  Object.keys(pcmPlay).forEach((id) => destroyPcmPlay(id));
   if (media) media.getTracks().forEach((t) => t.stop());
   media = null;
   inCall = false;
@@ -1103,6 +1115,8 @@ function allPeersWebRtcVideoReady() {
   return list.every((p) => peerHasLiveVideo(p));
 }
 
+let audioUnlockedOnce = false;
+
 function unlockAudio() {
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1110,6 +1124,8 @@ function unlockAudio() {
     if (!audioUnlockCtx) audioUnlockCtx = new Ctx();
     if (audioUnlockCtx.state === 'suspended') audioUnlockCtx.resume().catch(() => {});
     if (pcmSendCtx && pcmSendCtx.state === 'suspended') pcmSendCtx.resume().catch(() => {});
+    if (audioUnlockedOnce) return;
+    audioUnlockedOnce = true;
     const a = new Audio();
     a.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
     a.play().catch(() => {});
@@ -1128,11 +1144,18 @@ function floatTo16BitPCM(float32) {
 function downsampleBuffer(buffer, fromRate, toRate) {
   if (fromRate === toRate) return buffer;
   const ratio = fromRate / toRate;
-  const newLen = Math.round(buffer.length / ratio);
+  const newLen = Math.floor(buffer.length / ratio);
   const result = new Float32Array(newLen);
   for (let i = 0; i < newLen; i++) {
-    const idx = Math.floor(i * ratio);
-    result[i] = buffer[idx] || 0;
+    const start = Math.floor(i * ratio);
+    const end = Math.min(buffer.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let n = 0;
+    for (let j = start; j < end; j++) {
+      sum += buffer[j];
+      n++;
+    }
+    result[i] = n ? (sum / n) : (buffer[start] || 0);
   }
   return result;
 }
@@ -1151,36 +1174,100 @@ function base64ToInt16(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+  const out = new Int16Array(bytes.length >> 1);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = bytes[i * 2] | (bytes[i * 2 + 1] << 8);
+  }
+  return out;
+}
+
+function destroyPcmPlay(from) {
+  const slot = pcmPlay[from];
+  if (!slot) return;
+  try { if (slot.proc) slot.proc.disconnect(); } catch (e) {}
+  try { if (slot.gain) slot.gain.disconnect(); } catch (e) {}
+  delete pcmPlay[from];
+}
+
+function ensurePcmPlay(from) {
+  if (pcmPlay[from]) return pcmPlay[from];
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!audioUnlockCtx) audioUnlockCtx = new Ctx();
+  const ctx = audioUnlockCtx;
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  const capacity = PCM_TARGET_RATE * 2;
+  const ring = new Float32Array(capacity);
+  const gain = ctx.createGain();
+  gain.gain.value = 1;
+  const proc = ctx.createScriptProcessor(1024, 1, 1);
+  const slot = {
+    ring,
+    capacity,
+    write: 0,
+    readF: 0,
+    filled: 0,
+    playing: false,
+    gain,
+    proc,
+    rate: PCM_TARGET_RATE
+  };
+  slot.underrun = 0;
+  proc.onaudioprocess = (ev) => {
+    const out = ev.outputBuffer.getChannelData(0);
+    const step = slot.rate / ctx.sampleRate;
+    if (!slot.playing) {
+      if (slot.filled < slot.rate * 0.05) {
+        out.fill(0);
+        return;
+      }
+      slot.playing = true;
+      slot.underrun = 0;
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (slot.filled < 2) {
+        out[i] = 0;
+        slot.underrun++;
+        if (slot.underrun > 2048) slot.playing = false;
+        continue;
+      }
+      slot.underrun = 0;
+      const idx = slot.readF;
+      const i0 = Math.floor(idx) % slot.capacity;
+      const i1 = (i0 + 1) % slot.capacity;
+      const frac = idx - Math.floor(idx);
+      out[i] = slot.ring[i0] * (1 - frac) + slot.ring[i1] * frac;
+      slot.readF += step;
+      if (slot.readF >= slot.capacity) slot.readF -= slot.capacity;
+      slot.filled = Math.max(0, slot.filled - step);
+    }
+  };
+  proc.connect(gain);
+  gain.connect(ctx.destination);
+  pcmPlay[from] = slot;
+  return slot;
 }
 
 function playPcmChunk(from, int16, rate) {
   try {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
-    if (!audioUnlockCtx) audioUnlockCtx = new Ctx();
-    const ctx = audioUnlockCtx;
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-    if (!pcmPlay[from]) {
-      const g = ctx.createGain();
-      g.gain.value = 1;
-      g.connect(ctx.destination);
-      pcmPlay[from] = { nextTime: 0, gain: g };
+    const slot = ensurePcmPlay(from);
+    if (!slot || !int16 || !int16.length) return;
+    if (rate) slot.rate = rate;
+    if (slot.filled > slot.rate * 0.4) {
+      const drop = slot.filled - Math.floor(slot.rate * 0.1);
+      slot.readF = (slot.readF + drop) % slot.capacity;
+      slot.filled -= drop;
+      slot.playing = false;
     }
-    const slot = pcmPlay[from];
-    const now = ctx.currentTime;
-    // تأخیر زیاد = چانک را بنداز (ریست nextTime باعث همپوشانی و تکرار می‌شود)
-    if (slot.nextTime > now + 0.28) return;
-    const f32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 0x8000;
-    const buf = ctx.createBuffer(1, f32.length, rate || PCM_TARGET_RATE);
-    buf.copyToChannel(f32, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(slot.gain);
-    if (slot.nextTime < now + 0.01) slot.nextTime = now + 0.01;
-    src.start(slot.nextTime);
-    slot.nextTime += buf.duration;
+    for (let i = 0; i < int16.length; i++) {
+      if (slot.filled >= slot.capacity - 2) {
+        slot.readF = (Math.floor(slot.readF) + 1) % slot.capacity;
+        slot.filled = Math.max(0, slot.filled - 1);
+      }
+      slot.ring[slot.write] = int16[i] / 0x8000;
+      slot.write = (slot.write + 1) % slot.capacity;
+      slot.filled++;
+    }
   } catch (e) {}
 }
 
@@ -1207,32 +1294,39 @@ function startPcmCapture() {
     pcmSendCtx = new Ctx();
     const stream = new MediaStream(tracks);
     pcmSource = pcmSendCtx.createMediaStreamSource(stream);
-    const bufferSize = 2048;
+    const bufferSize = 4096;
     pcmProcessor = pcmSendCtx.createScriptProcessor(bufferSize, 1, 1);
     pcmSilent = pcmSendCtx.createGain();
     pcmSilent.gain.value = 0;
-    let sendBusy = false;
+    let speechHold = 0;
     pcmProcessor.onaudioprocess = (ev) => {
-      if (!inCall || !wantMic || sendBusy) return;
+      if (!inCall || !wantMic) return;
       const policy = table && table.media ? table.media : { canSpeak: true };
       if (policy.canSpeak === false) return;
-      if (ws && ws.readyState === 1 && ws.bufferedAmount > 120000) return;
+      if (ws && ws.readyState === 1 && ws.bufferedAmount > 80000) return;
       const input = ev.inputBuffer.getChannelData(0);
-      // اسکیل ساده برای تشخیص سکوت
       let peak = 0;
-      for (let i = 0; i < input.length; i += 8) {
-        const v = Math.abs(input[i]);
-        if (v > peak) peak = v;
+      let sumSq = 0;
+      for (let i = 0; i < input.length; i++) {
+        const v = input[i];
+        const a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+        sumSq += v * v;
       }
-      if (peak < 0.008) return;
+      const rms = Math.sqrt(sumSq / input.length);
+      // دروازه سکوت محکم‌تر تا نویز پس‌زمینه نرود
+      if (peak < 0.02 && rms < 0.01) {
+        speechHold = Math.max(0, speechHold - 1);
+        if (speechHold <= 0) return;
+      } else {
+        speechHold = 6; // چند فریم بعد از قطع حرف هم بفرست
+      }
       const down = downsampleBuffer(input, pcmSendCtx.sampleRate, PCM_TARGET_RATE);
       const pcm = floatTo16BitPCM(down);
-      sendBusy = true;
       try {
         const data = pcmBytesToBase64(pcm);
         send({ t: 'av', kind: 'audio', mime: 'pcm16', rate: PCM_TARGET_RATE, data });
       } catch (e) {}
-      sendBusy = false;
     };
     pcmSource.connect(pcmProcessor);
     pcmProcessor.connect(pcmSilent);
@@ -1327,40 +1421,34 @@ function onRelayPacket(msg) {
     return;
   }
   if (msg.kind === 'audio') {
-    // صدا فقط از رله؛ برای میزبان همیشه پخش کن مگر صریحاً قطع شده باشد
+    // فقط رله PCM — WebRTC صدا پخش نمی‌شود تا تکرار/اکو نیاید
     const hearMap = (table.media && table.media.hear) || {};
     const allowed = table.youAreHost
       ? hearMap[msg.from] !== false
       : hearMap[msg.from] === true;
     if (!allowed) return;
-    unlockAudio();
     if (msg.mime === 'pcm16' || (typeof msg.mime === 'string' && msg.mime.indexOf('pcm') === 0)) {
       playPcmChunk(msg.from, base64ToInt16(msg.data), msg.rate || PCM_TARGET_RATE);
-      return;
     }
-    // سازگاری با کلاینت قدیمی (webm) — بدون صف تکراری
-    try {
-      const bin = atob(msg.data);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: msg.mime || 'audio/webm' }));
-      const a = new Audio(url);
-      a.onended = () => URL.revokeObjectURL(url);
-      a.onerror = () => URL.revokeObjectURL(url);
-      a.play().catch(() => URL.revokeObjectURL(url));
-    } catch (e) {}
   }
 }
 
 function makePeer(id) {
   if (peers[id]) return peers[id];
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+  // صدا فقط از رله؛ المان صوت WebRTC عمداً خاموش می‌ماند تا تکرار نشود
   const au = document.createElement('audio');
-  au.autoplay = true;
+  au.autoplay = false;
+  au.muted = true;
+  au.volume = 0;
   au.playsInline = true;
-  document.body.appendChild(au);
   const peer = { pc, stream: new MediaStream(), au, q: [] };
-  if (media) media.getTracks().forEach((t) => pc.addTrack(t, media));
+  // فقط ویدیو روی WebRTC؛ صدا از PCM رله می‌آید
+  if (media) {
+    media.getVideoTracks().forEach((t) => {
+      try { pc.addTrack(t, media); } catch (e) {}
+    });
+  }
   try {
     const tx = pc.getTransceivers().find((x) => x.sender && x.sender.track && x.sender.track.kind === 'video');
     if (tx && tx.sender && tx.sender.setParameters) {
@@ -1372,12 +1460,14 @@ function makePeer(id) {
     }
   } catch (e) {}
   pc.ontrack = (e) => {
+    if (e.track && e.track.kind === 'audio') {
+      try { e.track.enabled = false; } catch (err) {}
+      return;
+    }
     const stream = e.streams[0] || new MediaStream([e.track]);
-    stream.getTracks().forEach((t) => {
-      if (!peer.stream.getTracks().includes(t)) peer.stream.addTrack(t);
+    stream.getVideoTracks().forEach((t) => {
+      if (!peer.stream.getVideoTracks().includes(t)) peer.stream.addTrack(t);
     });
-    au.srcObject = peer.stream;
-    au.play().catch(() => {});
     renderStage();
     applyMedia();
   };
@@ -1407,7 +1497,7 @@ async function onSignal(x) {
   try {
     if (x.k === 'h') {
       if (me.id < x.f) {
-        await pc.setLocalDescription(await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true }));
+        await pc.setLocalDescription(await pc.createOffer({ offerToReceiveAudio: false, offerToReceiveVideo: true }));
         send({ t: 'sig', data: { f: me.id, t: x.f, k: 'o', d: pc.localDescription.toJSON() } });
       } else if (!x.t) send({ t: 'sig', data: { f: me.id, t: x.f, k: 'h' } });
     } else if (x.k === 'o') {
@@ -1431,27 +1521,28 @@ function applyMedia() {
     media.getAudioTracks().forEach((t) => { t.enabled = !!(inCall && wantMic && policy.canSpeak !== false); });
     media.getVideoTracks().forEach((t) => { t.enabled = !!(inCall && wantCam && policy.canShow !== false); });
   }
+  // همهٔ ویدیوها همیشه mute — صدا فقط از حلقهٔ PCM
+  document.querySelectorAll('#stage video').forEach((v) => {
+    v.muted = true;
+    v.volume = 0;
+  });
   for (const id in peers) {
     const hear = policy.hear[id] !== false && (table.youAreHost || policy.hear[id] === true || table.phase !== 'playing');
-    const tile = document.querySelector(`[data-pid="${CSS.escape(id)}"] video`);
-    if (tile) {
-      // تصویر از WebRTC/رله؛ صدا فقط از رله تا دوبل نشود
-      tile.muted = true;
-      tile.volume = 0;
-    }
     if (peers[id].au) {
       peers[id].au.muted = true;
       peers[id].au.volume = 0;
-    }
-    if (relayAudioQueue[id] && relayAudioQueue[id].player) {
-      relayAudioQueue[id].player.muted = !hear;
-      relayAudioQueue[id].player.volume = hear ? 1 : 0;
-      if (hear) relayAudioQueue[id].player.play().catch(() => {});
+      try { peers[id].au.pause(); } catch (e) {}
     }
     if (pcmPlay[id] && pcmPlay[id].gain) {
       pcmPlay[id].gain.gain.value = hear ? 1 : 0;
     }
   }
+  // میزبان/بازیکن: برای کسانی که نباید شنیده شوند gain را قطع کن
+  Object.keys(pcmPlay).forEach((id) => {
+    if (!pcmPlay[id] || !pcmPlay[id].gain) return;
+    const hear = policy.hear[id] !== false && (table.youAreHost || policy.hear[id] === true || table.phase !== 'playing');
+    pcmPlay[id].gain.gain.value = hear ? 1 : 0;
+  });
 }
 
 clearInterval(tickTimer);
