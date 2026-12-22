@@ -4,9 +4,22 @@ const path = require('path');
 const os = require('os');
 const { WebSocketServer } = require('ws');
 const accounts = require('./accounts');
+const { ROLES, SETUPS, dealForCount, compositionSummary, setupPreview, validateCustom, roleById } = require('./roles');
+const {
+  isMafia,
+  winnerOf,
+  resolveNight,
+  voteTally,
+  nightGroupsPresent,
+  playerInGroup,
+  mediaGroupLabel,
+  aliveList
+} = require('./gameLogic');
 
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, 'public');
+const DATA_DIR = path.join(__dirname, 'data');
+const TABLES_FILE = path.join(DATA_DIR, 'tables.json');
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -16,23 +29,153 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8'
 };
-
-const MAFIA = ['پدرخوانده', 'ساول گودمن', 'مافیای ساده'];
-const NIGHT = ['مافیا', 'دکتر', 'کارآگاه', 'لئون'];
-const DESC = {
-  'پدرخوانده': 'رئیس مافیا؛ استعلام کارآگاه او را شهروند نشان می‌دهد.',
-  'ساول گودمن': 'مافیا؛ یک بار می‌تواند با تأیید گرداننده یک بازیکن را بخرد.',
-  'مافیای ساده': 'عضو تیم مافیا. شب‌ها همراه بقیه هدف را انتخاب می‌کنید.',
-  'دکتر': 'هر شب یک نفر را نجات می‌دهد؛ یک بار می‌تواند خودش را نجات دهد.',
-  'کارآگاه': 'هر شب از هویت یک نفر استعلام می‌گیرد.',
-  'لئون': 'حرفه‌ای؛ یک بار در کل بازی شلیک می‌کند. اگر شهروند را بزند خودش می‌میرد.',
-  'رویین‌تن': 'یک بار از شلیک شبانه جان سالم به در می‌برد.',
-  'شهردار': 'یک بار می‌تواند اعدام روز را لغو کند.',
-  'شهروند ساده': 'با بحث و رأی‌گیری مافیا را پیدا کنید.'
-};
+const NIGHT_STEP_MS = 12000;
 
 const tables = new Map();
 const clients = new Map();
+
+function roleCatalog() {
+  return Object.values(ROLES).map((r) => ({
+    id: r.id,
+    name: r.name,
+    team: r.team,
+    description: r.description,
+    phase: r.phase
+  }));
+}
+
+function clearNightAuto(table) {
+  if (!table) return;
+  if (table.nightAutoTimer) {
+    clearTimeout(table.nightAutoTimer);
+    table.nightAutoTimer = null;
+  }
+  table.nightAuto = false;
+}
+
+function advanceNightWake(table) {
+  const groups = nightGroupsPresent(table);
+  if (!groups.length) {
+    table.awake = '';
+    table.announce = 'نقشی برای بیدار شدن در شب باقی نمانده است';
+    return 'empty';
+  }
+  if (!table.awake) {
+    table.awake = groups[0].id;
+    table.announce = mediaGroupLabel(table.awake) + ' بیدار است';
+    return 'awake';
+  }
+  const idx = groups.findIndex((g) => g.id === table.awake);
+  if (idx < 0 || idx >= groups.length - 1) {
+    table.awake = '';
+    table.announce = 'همه نقش‌های شب بیدار شدند. نتیجه شب را اعلام کنید.';
+    return 'done';
+  }
+  table.awake = groups[idx + 1].id;
+  table.announce = mediaGroupLabel(table.awake) + ' بیدار است';
+  return 'awake';
+}
+
+function scheduleNightAuto(table) {
+  if (!table || !table.nightAuto) return;
+  if (table.nightAutoTimer) clearTimeout(table.nightAutoTimer);
+  table.nightAutoTimer = setTimeout(() => {
+    if (!tables.has(table.id) || table.phase !== 'playing' || !table.nightAuto) return;
+    const result = advanceNightWake(table);
+    if (result === 'awake') runBots(table);
+    broadcastTable(table);
+    persistSoon();
+    if (result === 'awake') scheduleNightAuto(table);
+    else table.nightAuto = false;
+  }, NIGHT_STEP_MS);
+}
+
+function serializeTable(table) {
+  return {
+    id: table.id,
+    name: table.name,
+    max: table.max,
+    hostId: table.hostId,
+    hostName: table.hostName,
+    phase: table.phase,
+    awake: table.awake || '',
+    announce: table.announce || '',
+    vote: !!table.vote,
+    inquiry: table.inquiry || null,
+    reporterResult: table.reporterResult || null,
+    nightLog: table.nightLog || '',
+    hostNotes: table.hostNotes || '',
+    floor: null,
+    autoStart: table.autoStart !== false,
+    rolesLocked: !!table.rolesLocked,
+    scored: !!table.scored,
+    jokerWin: !!table.jokerWin,
+    composition: table.composition || '',
+    customRoles: table.customRoles || null,
+    pendingLynch: table.pendingLynch || null,
+    defense: table.defense || null,
+    lastMafiaTarget: table.lastMafiaTarget || '',
+    startedAt: table.startedAt || 0,
+    nightHistory: table.nightHistory || [],
+    chat: (table.chat || []).slice(-40),
+    stats: table.stats || null,
+    created: table.created,
+    players: [...table.players.values()].map((p) => ({
+      ...p,
+      online: false,
+      call: false,
+      cam: false,
+      mic: false,
+      hand: false
+    })),
+    spectators: table.spectators ? [...table.spectators.values()] : []
+  };
+}
+
+function hydrateTable(raw) {
+  const table = { ...raw };
+  table.players = new Map((raw.players || []).map((p) => [p.id, { ...p }]));
+  table.spectators = new Map((raw.spectators || []).map((s) => [s.id, s]));
+  table.hostCall = false;
+  table.hostCam = false;
+  table.hostMic = false;
+  table.hostOnline = false;
+  table.floor = null;
+  table.nightAuto = false;
+  table.nightAutoTimer = null;
+  table.voteTimer = null;
+  table.defenseTimer = null;
+  table.forgeInquiry = null;
+  table.chat = table.chat || [];
+  table.nightHistory = table.nightHistory || [];
+  return table;
+}
+
+let persistTimer = null;
+function persistSoon() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(saveTables, 800);
+}
+
+function saveTables() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    const list = [...tables.values()].map(serializeTable);
+    fs.writeFileSync(TABLES_FILE, JSON.stringify(list, null, 2));
+  } catch (e) {}
+}
+
+function loadTables() {
+  try {
+    if (!fs.existsSync(TABLES_FILE)) return;
+    const list = JSON.parse(fs.readFileSync(TABLES_FILE, 'utf8'));
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      if (!raw || !raw.id || !raw.name) continue;
+      tables.set(raw.id, hydrateTable(raw));
+    }
+  } catch (e) {}
+}
 
 function uid(prefix) {
   return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -40,10 +183,6 @@ function uid(prefix) {
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-
-function groupOf(role) {
-  return MAFIA.includes(role) ? 'مافیا' : role;
 }
 
 function lanUrls() {
@@ -88,87 +227,77 @@ function alivePlayers(table) {
   return [...table.players.values()].filter((p) => p.alive !== false);
 }
 
-function mafiaCount(table) {
-  return alivePlayers(table).filter((p) => MAFIA.includes(p.role)).length;
-}
-
-function winnerOf(table) {
-  if (table.phase !== 'playing') return '';
-  const alive = alivePlayers(table);
-  const mf = mafiaCount(table);
-  if (mf === 0) return 'شهروندان برنده شدند';
-  if (mf >= alive.length - mf) return 'مافیا برنده شد';
-  return '';
-}
-
-function mafiaSeats(n) {
-  if (n <= 5) return 1;
-  if (n <= 7) return 2;
-  if (n <= 9) return 3;
-  if (n <= 12) return 4;
-  if (n <= 15) return 5;
-  if (n <= 18) return 6;
-  return 7;
-}
-
-function dealRoles(players) {
-  const n = players.length;
-  const m = mafiaSeats(n);
-  let roles = ['پدرخوانده'];
-  if (m >= 2) roles.push('ساول گودمن');
-  while (roles.length < m) roles.push('مافیای ساده');
-  const specials = [];
-  if (n >= 4) specials.push('دکتر');
-  if (n >= 5) specials.push('کارآگاه');
-  if (n >= 7) specials.push('لئون');
-  if (n >= 8) specials.push('رویین‌تن');
-  if (n >= 9) specials.push('شهردار');
-  const townSlots = n - m;
-  roles = roles.concat(specials.slice(0, Math.max(0, townSlots - 1)));
-  while (roles.length < n) roles.push('شهروند ساده');
-  if (roles.length > n) roles = roles.slice(0, n);
-  for (let i = roles.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [roles[i], roles[j]] = [roles[j], roles[i]];
-  }
-  return roles;
-}
-
-function roleSummary(roles) {
-  const counts = {};
-  for (const r of roles) counts[r] = (counts[r] || 0) + 1;
-  return Object.keys(counts).map((r) => (counts[r] > 1 ? counts[r] + ' ' : '') + r).join('، ');
+function resetPlayerFlags(p) {
+  p.roleLocked = true;
+  p.alive = true;
+  p.target = '';
+  p.vt = '';
+  p.hand = false;
+  p.savedSelf = false;
+  p.armorUsed = false;
+  p.silenced = false;
+  p.poisoned = false;
+  p.poisonTicks = 0;
+  p.poisonUsed = false;
+  p.sniperUsed = false;
+  p.negotiateUsed = false;
+  p.forgeUsed = false;
+  p.reporterUsed = false;
+  p.judgeUsed = false;
+  p.lastHealId = '';
+  p.lastGuardId = '';
+  p.lastSilenceId = '';
+  p.willText = '';
+  p.willPending = '';
 }
 
 function beginGame(table) {
   if (table.phase === 'playing' || table.rolesLocked) return 'نقش‌ها قبلاً پخش و قفل شده‌اند.';
   if (table.players.size < 4) return 'حداقل ۴ بازیکن لازم است.';
   if (table.players.size > 20) return 'حداکثر ۲۰ بازیکن مجاز است.';
+  clearNightAuto(table);
   const list = [...table.players.values()].sort((a, b) => a.joined - b.joined);
-  const roles = dealRoles(list);
+  const n = list.length;
+  if (table.customRoles && table.customRoles.length && table.customRoles.length !== n) {
+    return 'ترکیب سفارشی ' + table.customRoles.length + ' نقش دارد ولی ' + n + ' بازیکن نشسته‌اند. ترکیب را اصلاح کنید یا به پیش‌فرض برگردید.';
+  }
+  const custom = table.customRoles && table.customRoles.length === n ? table.customRoles : null;
+  const err = custom ? validateCustom(custom) : '';
+  if (err) return err;
+  let roleIds;
+  try { roleIds = dealForCount(n, custom); } catch (e) { return 'ترکیب نقش برای این تعداد تعریف نشده است.'; }
   list.forEach((p, i) => {
-    p.role = roles[i];
-    p.roleLocked = true;
-    p.alive = true;
-    p.target = '';
-    p.vt = '';
-    p.used = false;
-    p.savedSelf = false;
-    p.shot = false;
-    p.mayorUsed = false;
-    p.bought = false;
-    p.hand = false;
+    const def = roleById(roleIds[i]);
+    p.roleId = roleIds[i];
+    p.role = def.name;
+    p.desc = def.description;
+    p.team = def.team;
+    resetPlayerFlags(p);
     if (p.accountId) accounts.addGame(p.accountId);
   });
   table.phase = 'playing';
   table.rolesLocked = true;
   table.scored = false;
+  table.jokerWin = false;
   table.awake = '';
   table.vote = false;
   table.inquiry = null;
+  table.reporterResult = null;
   table.floor = null;
-  table.composition = roleSummary(roles);
-  table.announce = 'نقش‌ها پخش و قفل شد. هیچ‌کس نمی‌تواند نقش خود را عوض کند.';
+  table.pendingLynch = null;
+  table.defense = null;
+  table.lastMafiaTarget = '';
+  table.startedAt = Date.now();
+  table.stats = null;
+  table.nightHistory = [];
+  table.chat = table.chat || [];
+  table.lastPollSnapshot = null;
+  table.voteEndsAt = 0;
+  clearVoteTimer(table);
+  clearDefenseTimer(table);
+  table.composition = compositionSummary(roleIds);
+  table.announce = 'نقش‌ها پخش و قفل شد. هر کس فقط نقش خودش را می‌بیند.';
+  pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: table.announce, at: Date.now() });
   return '';
 }
 
@@ -182,58 +311,248 @@ function noteWinner(table) {
   const w = winnerOf(table);
   if (!w || table.scored) return;
   table.scored = true;
+  table.stats = buildGameStats(table);
   const mafiaWin = w.includes('مافیا');
+  const jokerWin = w.includes('جوکر');
+  const serialWin = w.includes('قاتل');
   for (const p of table.players.values()) {
     if (!p.accountId) continue;
-    const isMafia = MAFIA.includes(p.role);
-    if ((mafiaWin && isMafia) || (!mafiaWin && !isMafia)) accounts.addWin(p.accountId);
+    if (jokerWin && p.roleId === 'joker') accounts.addWin(p.accountId);
+    else if (serialWin && p.roleId === 'serialKiller') accounts.addWin(p.accountId);
+    else if (mafiaWin && isMafia(p)) accounts.addWin(p.accountId);
+    else if (!mafiaWin && !jokerWin && !serialWin && p.team === 'town') accounts.addWin(p.accountId);
   }
-}
-
-function voteTally(table) {
-  const counts = {};
-  for (const p of table.players.values()) {
-    if (p.alive !== false && p.vt) counts[p.vt] = (counts[p.vt] || 0) + 1;
-  }
-  return counts;
-}
-
-function majorityTarget(table, group) {
-  const counts = {};
-  for (const p of table.players.values()) {
-    if (p.alive !== false && groupOf(p.role) === group && p.target) {
-      counts[p.target] = (counts[p.target] || 0) + 1;
-    }
-  }
-  return Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || '';
+  pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: 'پایان بازی: ' + w, at: Date.now() });
 }
 
 const SPEECH_MS = 45000;
 const EXTRA_MS = 20000;
+const POLL_MS = 45000;
+const DEFENSE_MS = 30000;
+const BOT_NAMES = ['آریا', 'نیما', 'سارا', 'کیان', 'هستی', 'رادین', 'مهرسا', 'پویا', 'یسنا', 'آرمین', 'باران', 'کسری'];
 
 function floorActive(table) {
   return !!(table.floor && table.floor.speakerId && table.floor.endsAt > Date.now());
 }
 
+function clearVoteTimer(table) {
+  if (!table) return;
+  if (table.voteTimer) {
+    clearTimeout(table.voteTimer);
+    table.voteTimer = null;
+  }
+}
+
+function clearDefenseTimer(table) {
+  if (!table) return;
+  if (table.defenseTimer) {
+    clearTimeout(table.defenseTimer);
+    table.defenseTimer = null;
+  }
+}
+
+function pushChat(table, entry) {
+  table.chat = table.chat || [];
+  table.chat.push(entry);
+  if (table.chat.length > 100) table.chat = table.chat.slice(-100);
+}
+
+function chatVisibleTo(table, clientId, msg) {
+  if (table.hostId === clientId) return true;
+  if (msg.scope === 'system') return true;
+  const me = seated(table, clientId);
+  const spec = (table.spectators || new Map()).get(clientId);
+  if (msg.scope === 'day') {
+    if (spec) return true;
+    if (!me) return false;
+    if (table.phase !== 'playing') return true;
+    if (table.awake) return false;
+    return true;
+  }
+  if (msg.scope === 'night') {
+    if (!me || me.alive === false) return false;
+    return !!(table.awake && playerInGroup(me, table.awake));
+  }
+  return !!me || !!spec;
+}
+
+function broadcastChat(table, entry) {
+  for (const c of clients.values()) {
+    if (c.tableId !== table.id) continue;
+    if (!chatVisibleTo(table, c.id, entry)) continue;
+    send(c.ws, { t: 'chat', msg: entry });
+  }
+}
+
+function buildGameStats(table) {
+  const alive = [...table.players.values()];
+  const durationMs = table.startedAt ? (Date.now() - table.startedAt) : 0;
+  const reveal = alive.map((p) => ({
+    name: p.name,
+    role: p.role || '',
+    team: p.team || '',
+    alive: p.alive !== false,
+    bot: !!p.bot
+  }));
+  let correctTownVotes = 0;
+  let townVoters = 0;
+  if (table.lastPollSnapshot) {
+    for (const v of table.lastPollSnapshot) {
+      const voter = table.players.get(v.voterId);
+      const target = table.players.get(v.targetId);
+      if (!voter || voter.team !== 'town') continue;
+      townVoters++;
+      if (target && (target.team === 'mafia' || target.roleId === 'serialKiller' || target.roleId === 'joker')) correctTownVotes++;
+    }
+  }
+  return {
+    winner: winnerOf(table) || table.announce || '',
+    durationMs,
+    durationLabel: Math.floor(durationMs / 60000) + ' دقیقه و ' + Math.floor((durationMs % 60000) / 1000) + ' ثانیه',
+    reveal,
+    nightCount: (table.nightHistory || []).length,
+    townVoteAccuracy: townVoters ? Math.round((correctTownVotes * 100) / townVoters) : null,
+    correctTownVotes,
+    townVoters
+  };
+}
+
+function closePollToResult(table) {
+  clearVoteTimer(table);
+  if (!table.vote || table.pendingLynch) return;
+  const counts = voteTally(table);
+  const ranked = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+  table.lastPollSnapshot = [...table.players.values()]
+    .filter((p) => p.alive !== false && p.vt)
+    .map((p) => ({ voterId: p.id, targetId: p.vt }));
+  if (!ranked.length || (ranked.length > 1 && counts[ranked[0]] <= counts[ranked[1]])) {
+    table.vote = false;
+    table.pendingLynch = null;
+    table.defense = null;
+    table.voteEndsAt = 0;
+    table.announce = 'نظرسنجی بدون نتیجه تمام شد (تساوی یا بدون رأی).';
+    pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: table.announce, at: Date.now() });
+    broadcastTable(table);
+    return;
+  }
+  const victim = table.players.get(ranked[0]);
+  if (!victim) return;
+  table.vote = false;
+  table.pendingLynch = { id: victim.id, name: victim.name, votes: counts[ranked[0]] };
+  table.voteEndsAt = 0;
+  startDefense(table, victim);
+  table.announce = 'نتیجه نظرسنجی: ' + victim.name + ' (' + counts[ranked[0]] + ' رأی). وقت دفاع ۳۰ ثانیه.';
+  pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: table.announce, at: Date.now() });
+  broadcastTable(table);
+}
+
+function startDefense(table, victim) {
+  clearDefenseTimer(table);
+  const endsAt = Date.now() + DEFENSE_MS;
+  table.defense = { id: victim.id, name: victim.name, endsAt };
+  table.floor = {
+    speakerId: victim.id,
+    speakerName: victim.name,
+    endsAt,
+    startedAt: Date.now(),
+    grants: {},
+    extraCount: 0,
+    defense: true
+  };
+  table.defenseTimer = setTimeout(() => {
+    if (!tables.has(table.id) || !table.pendingLynch) return;
+    table.announce = 'وقت دفاع ' + victim.name + ' تمام شد. گرداننده می‌تواند اعدام را تأیید کند.';
+    broadcastTable(table);
+  }, DEFENSE_MS);
+}
+
+function schedulePollTimer(table) {
+  clearVoteTimer(table);
+  table.voteEndsAt = Date.now() + POLL_MS;
+  table.voteTimer = setTimeout(() => {
+    if (!tables.has(table.id) || !table.vote) return;
+    closePollToResult(table);
+  }, POLL_MS);
+}
+
+function runBots(table) {
+  if (!table || table.phase !== 'playing') return;
+  const alive = [...table.players.values()].filter((p) => p.bot && p.alive !== false);
+  if (!alive.length) return;
+  if (table.vote) {
+    for (const bot of alive) {
+      if (bot.vt) continue;
+      const targets = alivePlayers(table).filter((p) => p.id !== bot.id);
+      if (!targets.length) continue;
+      bot.vt = targets[Math.floor(Math.random() * targets.length)].id;
+    }
+  }
+  if (table.awake) {
+    for (const bot of alive) {
+      if (!playerInGroup(bot, table.awake) || bot.target) continue;
+      let targets = alivePlayers(table).filter((p) => p.id !== bot.id);
+      if (bot.roleId === 'mafiaDoctor') targets = targets.filter(isMafia);
+      if (bot.roleId === 'negotiator') targets = targets.filter((p) => p.roleId === 'citizen');
+      if (bot.roleId === 'forger') targets = targets.filter(isMafia);
+      if (!targets.length) continue;
+      bot.target = targets[Math.floor(Math.random() * targets.length)].id;
+    }
+  }
+}
+
+function addBots(table, count) {
+  const need = Math.max(0, Math.min(count, table.max - table.players.size));
+  const used = new Set([...table.players.values()].map((p) => p.name));
+  let added = 0;
+  for (let i = 0; i < BOT_NAMES.length && added < need; i++) {
+    const name = 'ربات ' + BOT_NAMES[i];
+    if (used.has(name)) continue;
+    const id = uid('bot');
+    table.players.set(id, {
+      id,
+      name,
+      joined: Date.now() + added,
+      alive: true,
+      online: true,
+      bot: true,
+      role: '',
+      roleId: '',
+      team: '',
+      desc: '',
+      target: '',
+      vt: '',
+      hand: false,
+      cam: false,
+      mic: false,
+      call: false,
+      accountId: ''
+    });
+    used.add(name);
+    added++;
+  }
+  return added;
+}
+
 function mediaPolicy(table, viewerId) {
   const host = table.hostId === viewerId;
   const me = seated(table, viewerId);
+  const spectator = !!(table.spectators && table.spectators.get(viewerId));
   const playing = table.phase === 'playing';
   const night = playing && !!table.awake;
   const day = playing && !table.awake;
   const lobby = !playing;
-  const myGroup = me ? groupOf(me.role) : '';
-  const aliveMe = !me || me.alive !== false;
   const floorOn = day && floorActive(table);
+  const inAwake = !!(me && table.awake && playerInGroup(me, table.awake));
 
   let canSpeak = false;
   let canShow = false;
   if (host) { canSpeak = true; canShow = true; }
+  else if (spectator) { canSpeak = false; canShow = false; }
   else if (me && lobby) { canSpeak = true; canShow = true; }
   else if (me && day && me.alive !== false) {
     canShow = true;
-    canSpeak = !floorOn || table.floor.speakerId === me.id;
-  } else if (me && night && me.alive !== false && myGroup === table.awake) {
+    canSpeak = (!floorOn || table.floor.speakerId === me.id) && !me.silenced;
+  } else if (me && night && me.alive !== false && inAwake) {
     canSpeak = true;
     canShow = true;
   }
@@ -242,8 +561,8 @@ function mediaPolicy(table, viewerId) {
   const see = {};
   const mark = (id, h, s) => { if (h) hear[id] = true; if (s) see[id] = true; };
 
-  const hearHost = host || lobby || day || night;
-  const seeHost = host || lobby || day || (night && me && me.alive !== false && myGroup === table.awake);
+  const hearHost = host || lobby || day || night || (spectator && day);
+  const seeHost = host || lobby || day || (night && inAwake) || (spectator && day);
   mark(table.hostId, hearHost, seeHost);
 
   for (const p of table.players.values()) {
@@ -259,6 +578,11 @@ function mediaPolicy(table, viewerId) {
       mark(p.id, true, true);
       continue;
     }
+    if (spectator) {
+      const living = p.alive !== false;
+      mark(p.id, day && living, day && living);
+      continue;
+    }
     if (day) {
       const living = p.alive !== false;
       mark(p.id, living, living || p.id === viewerId);
@@ -269,19 +593,25 @@ function mediaPolicy(table, viewerId) {
         mark(p.id, false, false);
         continue;
       }
-      const sameCircle = groupOf(p.role) === table.awake && p.alive !== false && myGroup === table.awake;
-      mark(p.id, sameCircle, sameCircle);
+      const same = playerInGroup(p, table.awake) && p.alive !== false && inAwake;
+      mark(p.id, same, same);
     }
   }
-  return { canSpeak, canShow, hear, see, aliveSpectator: !!(me && playing && me.alive === false) };
+  return {
+    canSpeak,
+    canShow,
+    hear,
+    see,
+    aliveSpectator: !!(me && playing && me.alive === false),
+    spectator
+  };
 }
 
 function viewFor(table, viewerId) {
   const host = table.hostId === viewerId;
   const me = seated(table, viewerId);
   const playing = table.phase === 'playing';
-  const myRole = me && me.role;
-  const iAmMafia = playing && MAFIA.includes(myRole);
+  const iAmMafia = !!(me && playing && isMafia(me));
   const players = [...table.players.values()]
     .sort((a, b) => a.joined - b.joined)
     .map((p) => {
@@ -294,38 +624,77 @@ function viewFor(table, viewerId) {
         cam: !!p.cam,
         mic: !!p.mic,
         call: !!p.call,
-        hand: !!p.hand
+        hand: !!p.hand,
+        silenced: !!p.silenced,
+        poisoned: !!(host && p.poisoned),
+        bot: !!p.bot,
+        voteWeight: p.roleId === 'mayor' ? 2 : 1
       };
       if (host) {
         out.role = p.role || '';
+        out.roleId = p.roleId || '';
+        out.team = p.team || '';
         out.target = p.target || '';
         out.targetName = p.target && table.players.get(p.target) ? table.players.get(p.target).name : '';
         out.vt = p.vt || '';
-        out.used = !!p.used;
-        out.savedSelf = !!p.savedSelf;
-        out.shot = !!p.shot;
-        out.mayorUsed = !!p.mayorUsed;
-        out.bought = !!p.bought;
+        out.armorUsed = !!p.armorUsed;
+        out.judgeUsed = !!p.judgeUsed;
+        out.sniperUsed = !!p.sniperUsed;
       } else if (p.id === viewerId) {
         out.role = p.role || '';
-        out.desc = DESC[p.role] || '';
+        out.roleId = p.roleId || '';
+        out.team = p.team || '';
+        out.desc = p.desc || (roleById(p.roleId) && roleById(p.roleId).description) || '';
         out.target = p.target || '';
         out.vt = p.vt || '';
-        out.used = !!p.used;
-        out.savedSelf = !!p.savedSelf;
-        out.shot = !!p.shot;
-        out.mayorUsed = !!p.mayorUsed;
-        out.bought = !!p.bought;
-        if (playing && p.role === 'کارآگاه' && table.inquiry && table.inquiry.detectiveId === p.id) {
-          out.inquiry = table.inquiry;
-        }
-      } else if (iAmMafia && MAFIA.includes(p.role)) {
+        out.judgeUsed = !!p.judgeUsed;
+        out.sniperUsed = !!p.sniperUsed;
+        out.reporterUsed = !!p.reporterUsed;
+        out.willPending = p.willPending || '';
+        if (playing && p.roleId === 'detective' && table.inquiry && table.inquiry.detectiveId === p.id) out.inquiry = table.inquiry;
+        if (playing && p.roleId === 'reporter' && table.reporterResult && table.reporterResult.reporterId === p.id) out.reporterResult = table.reporterResult;
+      } else if (iAmMafia && isMafia(p)) {
         out.mate = true;
         out.role = p.role;
+        out.roleId = p.roleId;
       }
-      if (table.vote) out.votes = voteTally(table)[p.id] || 0;
+      if (table.vote || table.pendingLynch) out.votes = voteTally(table)[p.id] || 0;
+      if (table.vote && p.alive !== false) {
+        out.hasVoted = !!p.vt;
+        if (p.vt) {
+          const tgt = table.players.get(p.vt);
+          out.votedFor = tgt ? tgt.name : '';
+          out.votedForId = p.vt;
+        }
+      }
       return out;
     });
+
+  const aliveNow = players.filter((p) => p.alive);
+  const votedNow = aliveNow.filter((p) => p.hasVoted);
+  const weightCast = aliveNow.reduce((s, p) => s + ((p.hasVoted ? (p.voteWeight || 1) : 0)), 0);
+  const poll = table.vote ? {
+    open: true,
+    voted: votedNow.length,
+    total: aliveNow.length,
+    abstain: aliveNow.length - votedNow.length,
+    weightCast,
+    endsAt: table.voteEndsAt || 0,
+    byTarget: aliveNow
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        votes: p.votes || 0,
+        pct: weightCast ? Math.round(((p.votes || 0) * 100) / weightCast) : 0,
+        voters: aliveNow.filter((v) => v.votedForId === p.id).map((v) => v.name)
+      }))
+      .sort((a, b) => b.votes - a.votes),
+    pending: aliveNow.filter((p) => !p.hasVoted).map((p) => p.name)
+  } : null;
+
+  const specs = table.spectators ? [...table.spectators.values()] : [];
+  const chatAll = table.chat || [];
+  const chat = chatAll.filter((m) => chatVisibleTo(table, viewerId, m)).slice(-60);
 
   const view = {
     id: table.id,
@@ -335,29 +704,49 @@ function viewFor(table, viewerId) {
     max: table.max,
     phase: table.phase,
     awake: table.awake || '',
+    awakeLabel: mediaGroupLabel(table.awake || ''),
     announce: table.announce || '',
+    hostNotes: table.hostNotes || '',
     vote: !!table.vote,
+    poll,
+    pendingLynch: table.pendingLynch || null,
+    defense: table.defense || null,
     created: table.created,
+    startedAt: table.startedAt || 0,
     winner: winnerOf(table),
+    stats: table.stats || null,
     youAreHost: host,
     youAreSeated: !!me,
+    youAreSpectator: !!(table.spectators && table.spectators.get(viewerId)),
     autoStart: table.autoStart !== false,
     rolesLocked: !!table.rolesLocked,
     composition: host ? (table.composition || '') : '',
+    setupPreview: setupPreview(Math.min(20, Math.max(4, table.players.size || table.max))),
+    defaultSetup: host ? (SETUPS[Math.min(20, Math.max(4, table.players.size || table.max))] || []) : [],
+    customRoles: host ? (table.customRoles || null) : null,
+    nightGroups: playing ? nightGroupsPresent(table) : [],
+    nightAuto: !!table.nightAuto,
+    roleCatalog: host && !playing ? roleCatalog() : undefined,
     hostCall: !!table.hostCall,
     hostCam: !!table.hostCam,
     hostMic: !!table.hostMic,
     floor: table.floor ? { ...table.floor, grants: table.floor.grants } : null,
     now: Date.now(),
     media: mediaPolicy(table, viewerId),
+    chat,
+    spectators: specs.map((s) => ({ id: s.id, name: s.name })),
+    botCount: [...table.players.values()].filter((p) => p.bot).length,
     players
   };
 
   if (host) {
     view.inquiry = table.inquiry || null;
     view.nightLog = table.nightLog || '';
+    view.nightHistory = table.nightHistory || [];
+  } else if (playing && !table.awake) {
+    view.nightHistory = (table.nightHistory || []).map((h) => ({ at: h.at, text: h.text, dead: h.dead }));
   }
-  if (me && playing && MAFIA.includes(me.role)) {
+  if (me && playing && isMafia(me)) {
     view.mates = players.filter((p) => p.mate && p.id !== viewerId).map((p) => p.name);
   }
   return view;
@@ -373,6 +762,7 @@ function broadcastTable(table) {
     if (c.tableId === table.id) send(c.ws, { t: 'state', table: viewFor(table, c.id) });
   }
   broadcastLobby();
+  persistSoon();
 }
 
 function leaveTable(client, { dropSeat } = {}) {
@@ -380,10 +770,11 @@ function leaveTable(client, { dropSeat } = {}) {
   const table = tables.get(client.tableId);
   client.tableId = null;
   if (!table) return;
+  if (table.spectators) table.spectators.delete(client.id);
   const player = table.players.get(client.id);
   if (player) {
     player.online = false;
-    if (dropSeat && table.phase === 'lobby' && table.hostId !== client.id) table.players.delete(client.id);
+    if (dropSeat && table.phase === 'lobby' && table.hostId !== client.id && !player.bot) table.players.delete(client.id);
   }
   if (table.hostId === client.id) table.hostOnline = false;
   if (table.players.size === 0 && !table.hostOnline) {
@@ -410,6 +801,7 @@ function attach(client, table) {
 function sit(client, table) {
   if (table.hostId === client.id) return 'گرداننده نقش بازی نمی‌کند و ناظر میز است.';
   if (!client.name) return 'اول اسمت را بنویس.';
+  if (table.spectators) table.spectators.delete(client.id);
   if (table.players.has(client.id)) {
     const p = table.players.get(client.id);
     p.online = true;
@@ -445,57 +837,6 @@ function sit(client, table) {
   return '';
 }
 
-function resolveNight(table) {
-  const kill = majorityTarget(table, 'مافیا');
-  const save = majorityTarget(table, 'دکتر');
-  const shot = majorityTarget(table, 'لئون');
-  const leon = [...table.players.values()].find((p) => p.role === 'لئون' && p.alive !== false);
-  const dead = new Set();
-  const notes = [];
-
-  if (save) {
-    const doc = [...table.players.values()].find((p) => p.role === 'دکتر' && p.alive !== false);
-    if (doc && save === doc.id) doc.savedSelf = true;
-  }
-
-  if (kill && kill !== save) {
-    const victim = table.players.get(kill);
-    if (victim && victim.role === 'رویین‌تن' && !victim.used) {
-      victim.used = true;
-      notes.push(victim.name + ' با رویین‌تنی از حمله جان سالم به در برد');
-    } else if (victim) {
-      dead.add(kill);
-    }
-  }
-
-  if (shot && leon && !leon.shot) {
-    leon.shot = true;
-    const target = table.players.get(shot);
-    if (target) {
-      if (MAFIA.includes(target.role) && target.role !== 'پدرخوانده') dead.add(shot);
-      else dead.add(leon.id);
-    }
-  }
-
-  for (const p of table.players.values()) p.target = '';
-  const names = [];
-  for (const id of dead) {
-    const p = table.players.get(id);
-    if (p) {
-      p.alive = false;
-      names.push(p.name);
-    }
-  }
-  table.awake = '';
-  table.vote = false;
-  table.inquiry = null;
-  table.floor = null;
-  for (const p of table.players.values()) if (p.alive === false) p.hand = false;
-  table.announce = names.length ? 'امشب کشته شد: ' + names.join('، ') : 'امشب کسی کشته نشد';
-  if (notes.length) table.announce += ' — ' + notes.join('؛ ');
-  table.nightLog = table.announce;
-}
-
 function executeVote(table) {
   const counts = voteTally(table);
   const ranked = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
@@ -503,13 +844,25 @@ function executeVote(table) {
   if (ranked.length && (ranked.length === 1 || counts[ranked[0]] > counts[ranked[1]])) {
     const victim = table.players.get(ranked[0]);
     if (victim) {
+      if (victim.roleId === 'joker') {
+        table.jokerWin = true;
+        msg = 'جوکر با رأی روز حذف شد و برنده مستقل شد: ' + victim.name;
+      } else {
+        msg = 'اعدام شد: ' + victim.name;
+        if (victim.roleId === 'willmaker' && victim.willPending) {
+          msg += ' — وصیت: ' + victim.willPending;
+        }
+      }
       victim.alive = false;
-      msg = 'اعدام شد: ' + victim.name;
     }
   }
   for (const p of table.players.values()) p.vt = '';
   table.vote = false;
+  table.pendingLynch = null;
+  table.defense = null;
+  if (table.floor && table.floor.defense) table.floor = null;
   table.announce = msg;
+  pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: msg, at: Date.now() });
 }
 
 function sendAccount(client) {
@@ -598,7 +951,11 @@ function handle(client, msg) {
       announce: '',
       vote: false,
       inquiry: null,
+      reporterResult: null,
       nightLog: '',
+      hostNotes: '',
+      nightHistory: [],
+      chat: [],
       floor: null,
       hostCall: false,
       hostCam: false,
@@ -606,9 +963,22 @@ function handle(client, msg) {
       autoStart: msg.autoStart !== false,
       rolesLocked: false,
       scored: false,
+      jokerWin: false,
       composition: '',
+      customRoles: null,
+      pendingLynch: null,
+      defense: null,
+      lastMafiaTarget: '',
+      nightAuto: false,
+      nightAutoTimer: null,
+      voteTimer: null,
+      defenseTimer: null,
+      voteEndsAt: 0,
+      startedAt: 0,
+      stats: null,
       created: Date.now(),
-      players: new Map()
+      players: new Map(),
+      spectators: new Map()
     };
     tables.set(table.id, table);
     attach(client, table);
@@ -623,12 +993,31 @@ function handle(client, msg) {
     if (!table) return send(client.ws, { t: 'error', message: 'میزی با این نام پیدا نشد.' });
     leaveTable(client, { dropSeat: false });
     attach(client, table);
-    if (table.hostId !== client.id) {
+    if (!table.spectators) table.spectators = new Map();
+    if (msg.spectate) {
+      table.players.delete(client.id);
+      table.spectators.set(client.id, { id: client.id, name: client.name });
+    } else if (table.hostId !== client.id) {
+      table.spectators.delete(client.id);
       const err = sit(client, table);
       if (err && !table.players.has(client.id) && table.phase === 'lobby') {
         send(client.ws, { t: 'error', message: err });
       } else maybeAutoStart(table);
     }
+    send(client.ws, { t: 'entered', tableId: table.id });
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'spectate') {
+    if (!client.name) return send(client.ws, { t: 'error', message: 'اول اسمت را بنویس.' });
+    const table = msg.tableId ? tables.get(msg.tableId) : findTableByName(msg.name);
+    if (!table) return send(client.ws, { t: 'error', message: 'میزی با این نام پیدا نشد.' });
+    leaveTable(client, { dropSeat: true });
+    attach(client, table);
+    if (!table.spectators) table.spectators = new Map();
+    if (table.players.has(client.id) && table.hostId !== client.id) table.players.delete(client.id);
+    table.spectators.set(client.id, { id: client.id, name: client.name });
     send(client.ws, { t: 'entered', tableId: table.id });
     broadcastTable(table);
     return;
@@ -670,6 +1059,9 @@ function handle(client, msg) {
   }
 
   if (msg.t === 'close' && host) {
+    clearNightAuto(table);
+    clearVoteTimer(table);
+    clearDefenseTimer(table);
     tables.delete(table.id);
     for (const c of clients.values()) {
       if (c.tableId === table.id) {
@@ -694,39 +1086,109 @@ function handle(client, msg) {
   }
 
   if (msg.t === 'wake' && host && table.phase === 'playing') {
-    const role = NIGHT.includes(msg.role) ? msg.role : '';
+    clearNightAuto(table);
+    const role = String(msg.role || '');
+    const valid = !role || nightGroupsPresent(table).some((g) => g.id === role);
+    if (!valid) return send(client.ws, { t: 'error', message: 'گروه شب نامعتبر است.' });
     for (const p of table.players.values()) {
-      if (role && groupOf(p.role) === role) p.target = '';
+      if (role && playerInGroup(p, role)) p.target = '';
     }
     table.awake = role;
     table.vote = false;
+    table.pendingLynch = null;
     table.floor = null;
     for (const p of table.players.values()) p.hand = false;
-    table.announce = role ? role + ' بیدار است' : 'شهر به خواب رفته است';
+    table.announce = role ? (mediaGroupLabel(role) + ' بیدار است') : 'شهر به خواب رفته است';
+    if (role) {
+      runBots(table);
+      setTimeout(() => { runBots(table); broadcastTable(table); }, 800);
+    }
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'wakeNext' && host && table.phase === 'playing') {
+    clearNightAuto(table);
+    table.vote = false;
+    table.pendingLynch = null;
+    table.floor = null;
+    for (const p of table.players.values()) p.hand = false;
+    advanceNightWake(table);
+    if (table.awake) {
+      runBots(table);
+      setTimeout(() => { runBots(table); broadcastTable(table); }, 800);
+    }
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'autoNight' && host && table.phase === 'playing') {
+    clearNightAuto(table);
+    table.vote = false;
+    table.pendingLynch = null;
+    table.floor = null;
+    for (const p of table.players.values()) p.hand = false;
+    table.awake = '';
+    table.nightAuto = true;
+    advanceNightWake(table);
+    broadcastTable(table);
+    scheduleNightAuto(table);
+    return;
+  }
+
+  if (msg.t === 'stopAutoNight' && host) {
+    clearNightAuto(table);
     broadcastTable(table);
     return;
   }
 
   if (msg.t === 'target' && me && table.phase === 'playing' && me.alive !== false && table.awake) {
-    if (groupOf(me.role) !== table.awake) return;
+    if (!playerInGroup(me, table.awake)) return;
     const target = table.players.get(msg.playerId);
     if (!target || target.alive === false) return;
-    if (me.role === 'دکتر' && target.id === me.id && me.savedSelf) {
-      return send(client.ws, { t: 'error', message: 'دکتر فقط یک بار می‌تواند خودش را نجات دهد.' });
+    if (me.roleId === 'doctor' && target.id === me.id && me.savedSelf) {
+      return send(client.ws, { t: 'error', message: 'پزشک فقط یک بار می‌تواند خودش را نجات دهد.' });
     }
-    if (me.role === 'لئون' && me.shot) {
-      return send(client.ws, { t: 'error', message: 'لئون فقط یک بار در کل بازی شلیک می‌کند.' });
+    if (me.roleId === 'sniper' && me.sniperUsed) {
+      return send(client.ws, { t: 'error', message: 'تک‌تیرانداز فقط یک بار شلیک می‌کند.' });
+    }
+    if (me.roleId === 'poisoner' && me.poisonUsed) {
+      return send(client.ws, { t: 'error', message: 'سم‌ساز قبلاً استفاده شده است.' });
+    }
+    if (me.roleId === 'reporter' && me.reporterUsed) {
+      return send(client.ws, { t: 'error', message: 'خبرنگار قبلاً استفاده شده است.' });
+    }
+    if (me.roleId === 'negotiator' && me.negotiateUsed) {
+      return send(client.ws, { t: 'error', message: 'مذاکره‌کننده قبلاً استفاده شده است.' });
+    }
+    if (me.roleId === 'forger' && me.forgeUsed) {
+      return send(client.ws, { t: 'error', message: 'جاعل قبلاً استفاده شده است.' });
+    }
+    if (me.roleId === 'mafiaDoctor' && !isMafia(target)) {
+      return send(client.ws, { t: 'error', message: 'دکتر مافیا فقط عضو مافیا را نجات می‌دهد.' });
+    }
+    if (me.roleId === 'negotiator' && target.roleId !== 'citizen') {
+      return send(client.ws, { t: 'error', message: 'مذاکره‌کننده فقط شهروند ساده را می‌تواند جذب کند.' });
+    }
+    if (me.roleId === 'forger' && !isMafia(target)) {
+      return send(client.ws, { t: 'error', message: 'جاعل فقط برای عضو مافیا کار می‌کند.' });
+    }
+    if (me.roleId === 'doctor' && me.lastHealId === target.id) {
+      return send(client.ws, { t: 'error', message: 'پزشک نمی‌تواند دو شب متوالی یک نفر را نجات دهد.' });
+    }
+    if (me.roleId === 'bodyguard' && me.lastGuardId === target.id) {
+      return send(client.ws, { t: 'error', message: 'محافظ نمی‌تواند دو شب متوالی از یک نفر محافظت کند.' });
+    }
+    if (me.roleId === 'silencer' && me.lastSilenceId === target.id) {
+      return send(client.ws, { t: 'error', message: 'سایلنسر نمی‌تواند دو شب متوالی یک نفر را ساکت کند.' });
     }
     me.target = target.id;
-    if (me.role === 'کارآگاه') {
-      const shown = target.role === 'پدرخوانده' ? 'شهروند' : MAFIA.includes(target.role) ? 'مافیا' : 'شهروند';
-      table.inquiry = { detectiveId: me.id, targetId: target.id, targetName: target.name, result: shown };
-    }
     broadcastTable(table);
     return;
   }
 
   if (msg.t === 'resolveNight' && host && table.phase === 'playing') {
+    clearNightAuto(table);
     resolveNight(table);
     noteWinner(table);
     broadcastTable(table);
@@ -734,35 +1196,152 @@ function handle(client, msg) {
   }
 
   if (msg.t === 'startVote' && host && table.phase === 'playing') {
+    clearNightAuto(table);
+    clearDefenseTimer(table);
     for (const p of table.players.values()) p.vt = '';
     table.vote = true;
     table.awake = '';
+    table.pendingLynch = null;
+    table.defense = null;
     table.floor = null;
-    table.announce = 'رأی‌گیری روز شروع شد';
+    table.announce = 'نظرسنجی اعدام شروع شد — ' + (POLL_MS / 1000) + ' ثانیه فرصت رأی';
+    schedulePollTimer(table);
+    runBots(table);
+    pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: table.announce, at: Date.now() });
     broadcastTable(table);
+    setTimeout(() => { runBots(table); broadcastTable(table); }, 1200);
     return;
   }
 
   if (msg.t === 'vote' && me && table.vote && me.alive !== false) {
+    if (msg.abstain || msg.clear || msg.playerId === '') {
+      me.vt = '';
+      broadcastTable(table);
+      return;
+    }
     const target = table.players.get(msg.playerId);
     if (!target || target.alive === false) return;
+    if (target.id === me.id) return send(client.ws, { t: 'error', message: 'نمی‌توانی به خودت رأی بدهی.' });
     me.vt = target.id;
     broadcastTable(table);
     return;
   }
 
-  if (msg.t === 'execute' && host && table.vote) {
+  if (msg.t === 'cancelVote' && host && (table.vote || table.pendingLynch)) {
+    clearVoteTimer(table);
+    clearDefenseTimer(table);
+    for (const p of table.players.values()) p.vt = '';
+    table.vote = false;
+    table.pendingLynch = null;
+    table.defense = null;
+    table.voteEndsAt = 0;
+    if (table.floor && table.floor.defense) table.floor = null;
+    table.announce = 'نظرسنجی اعدام لغو شد';
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'execute' && host && (table.vote || table.pendingLynch)) {
+    if (table.vote && !table.pendingLynch) {
+      closePollToResult(table);
+      return;
+    }
+    if (table.pendingLynch && table.defense && Date.now() < table.defense.endsAt && !msg.force) {
+      return send(client.ws, { t: 'error', message: 'هنوز وقت دفاع تمام نشده. صبر کن یا «اعدام فوری» بزن.' });
+    }
+    clearDefenseTimer(table);
+    table.defense = null;
     executeVote(table);
     noteWinner(table);
     broadcastTable(table);
     return;
   }
 
-  if (msg.t === 'mayor' && me && me.role === 'شهردار' && !me.mayorUsed && table.phase === 'playing') {
-    me.mayorUsed = true;
+  if (msg.t === 'judge' && me && me.roleId === 'judge' && !me.judgeUsed && table.pendingLynch) {
+    me.judgeUsed = true;
+    clearDefenseTimer(table);
+    table.pendingLynch = null;
+    table.defense = null;
     table.vote = false;
+    if (table.floor && table.floor.defense) table.floor = null;
     for (const p of table.players.values()) p.vt = '';
-    table.announce = 'شهردار اعدام امروز را لغو کرد';
+    table.announce = 'قاضی رأی‌گیری را باطل کرد';
+    pushChat(table, { id: uid('c'), scope: 'system', name: 'سیستم', text: table.announce, at: Date.now() });
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'chat') {
+    const text = String(msg.text || '').trim().slice(0, 200);
+    if (!text) return;
+    const spectator = table.spectators && table.spectators.get(client.id);
+    let scope = 'day';
+    if (table.phase === 'playing' && table.awake) {
+      if (host) scope = 'night';
+      else if (me && me.alive !== false && playerInGroup(me, table.awake)) scope = 'night';
+      else return send(client.ws, { t: 'error', message: 'شب فقط گروه بیدار می‌تواند در چت شب بنویسد.' });
+    } else {
+      scope = 'day';
+      if (!host && !me && !spectator) return;
+      if (me && me.alive === false) {
+        /* dead can write in day chat as ghost */
+      }
+    }
+    const entry = {
+      id: uid('c'),
+      scope,
+      from: client.id,
+      name: client.name || (me && me.name) || (spectator && spectator.name) || 'بازیکن',
+      text,
+      at: Date.now(),
+      ghost: !!(me && me.alive === false)
+    };
+    pushChat(table, entry);
+    broadcastChat(table, entry);
+    return;
+  }
+
+  if (msg.t === 'addBots' && host && table.phase === 'lobby') {
+    const n = Math.min(12, Math.max(1, Number(msg.count) || 1));
+    const added = addBots(table, n);
+    if (!added) return send(client.ws, { t: 'error', message: 'ظرفیت میز پر است یا ربات بیشتری نمی‌شود اضافه کرد.' });
+    maybeAutoStart(table);
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'clearBots' && host && table.phase === 'lobby') {
+    for (const [id, p] of [...table.players.entries()]) {
+      if (p.bot) table.players.delete(id);
+    }
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'setWill' && me && me.roleId === 'willmaker' && me.alive !== false) {
+    me.willPending = String(msg.text || '').trim().slice(0, 120);
+    send(client.ws, { t: 'error', message: me.willPending ? 'وصیت ذخیره شد.' : 'وصیت پاک شد.' });
+    return;
+  }
+
+  if (msg.t === 'setNotes' && host) {
+    table.hostNotes = String(msg.text || '').slice(0, 2000);
+    broadcastTable(table);
+    return;
+  }
+
+  if (msg.t === 'setComposition' && host && table.phase === 'lobby') {
+    if (msg.clear) {
+      table.customRoles = null;
+      table.composition = '';
+      broadcastTable(table);
+      return;
+    }
+    const ids = Array.isArray(msg.roles) ? msg.roles.map(String) : [];
+    const err = validateCustom(ids);
+    if (err) return send(client.ws, { t: 'error', message: err });
+    table.customRoles = ids;
+    table.composition = compositionSummary(ids);
     broadcastTable(table);
     return;
   }
@@ -779,6 +1358,9 @@ function handle(client, msg) {
   }
 
   if (msg.t === 'endGame' && host) {
+    clearNightAuto(table);
+    clearVoteTimer(table);
+    clearDefenseTimer(table);
     for (const p of table.players.values()) {
       p.role = '';
       p.roleLocked = false;
@@ -798,6 +1380,11 @@ function handle(client, msg) {
     table.vote = false;
     table.inquiry = null;
     table.floor = null;
+    table.pendingLynch = null;
+    table.defense = null;
+    table.stats = null;
+    table.voteEndsAt = 0;
+    table.startedAt = 0;
     table.rolesLocked = false;
     table.scored = false;
     table.composition = '';
@@ -877,6 +1464,28 @@ function handle(client, msg) {
     for (const c of clients.values()) {
       if (c.tableId === table.id && c.id !== client.id) send(c.ws, { t: 'ev', topic: 'sig', data: msg.data });
     }
+    return;
+  }
+
+  if (msg.t === 'av' && (msg.kind === 'audio' || msg.kind === 'video') && typeof msg.data === 'string') {
+    if (msg.data.length > 180000) return;
+    const speaking = host || (me && (
+      table.phase !== 'playing'
+      || (me.alive !== false && !table.awake)
+      || (me.alive !== false && table.awake && playerInGroup(me, table.awake))
+    ));
+    if (table.phase === 'playing' && !table.awake && floorActive(table) && !host) {
+      if (!me || table.floor.speakerId !== me.id) return;
+    }
+    if (!speaking && !(host && msg.kind === 'video')) return;
+    if (table.phase === 'playing' && me && me.alive === false) return;
+    for (const c of clients.values()) {
+      if (c.tableId !== table.id || c.id === client.id) continue;
+      const policy = mediaPolicy(table, c.id);
+      if (msg.kind === 'audio' && !policy.hear[client.id]) continue;
+      if (msg.kind === 'video' && !policy.see[client.id]) continue;
+      send(c.ws, { t: 'av', kind: msg.kind, data: msg.data, from: client.id, mime: msg.mime || '' });
+    }
   }
 }
 
@@ -893,7 +1502,9 @@ const srv = http.createServer((req, res) => {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('not found');
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
+    const headers = { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' };
+    if (/\.(js|css|html)$/i.test(full)) headers['Cache-Control'] = 'no-store';
+    res.writeHead(200, headers);
     res.end(data);
   });
 });
@@ -902,7 +1513,13 @@ const wss = new WebSocketServer({ server: srv });
 wss.on('connection', (ws) => {
   const client = { ws, id: uid('u'), name: '', tableId: null, user: null, token: '' };
   clients.set(ws, client);
-  send(ws, { t: 'hello', id: client.id, urls: lanUrls() });
+  send(ws, {
+    t: 'hello',
+    id: client.id,
+    urls: lanUrls(),
+    roles: roleCatalog(),
+    setups: Object.keys(SETUPS).map((n) => setupPreview(+n))
+  });
   send(ws, { t: 'tables', tables: publicTables(), urls: lanUrls() });
   ws.on('message', (raw) => {
     let msg;
@@ -917,7 +1534,12 @@ wss.on('connection', (ws) => {
   });
 });
 
+loadTables();
 srv.listen(PORT, '0.0.0.0', () => {
   console.log('Mafia server: http://localhost:' + PORT);
   for (const url of lanUrls()) console.log('Network: ' + url);
+  console.log('Tables restored: ' + tables.size);
 });
+
+process.on('SIGINT', () => { saveTables(); process.exit(0); });
+process.on('SIGTERM', () => { saveTables(); process.exit(0); });

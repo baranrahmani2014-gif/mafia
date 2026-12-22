@@ -23,6 +23,7 @@
     <div class="status-pills">
       <span id="conn" class="pill">در حال اتصال…</span>
       <span id="who" class="pill">مهمان</span>
+      <button id="sfxBtn" class="ghost small" title="صداهای رابط">صدا روشن</button>
       <button id="logoutBtn" class="ghost small hide">خروج از حساب</button>
     </div>
   </header>
@@ -104,7 +105,8 @@
             <input id="jt" maxlength="30" placeholder="همان نامی که گرداننده ساخته">
           </div>
           <button id="jb">ورود به بازی</button>
-          <p class="muted">همان نامی را بنویسید که گرداننده ساخته است. بعد از شروع، نقش تصادفی می‌گیرید و دیگر عوض نمی‌شود.</p>
+          <button id="jbSpec" class="ghost" style="margin-top:8px">ورود به‌عنوان تماشاگر</button>
+          <p class="muted">همان نامی را بنویسید که گرداننده ساخته است. تماشاگر نقش نمی‌گیرد و فقط روز را می‌بیند.</p>
         </div>
       </div>
 
@@ -122,6 +124,7 @@
         <div class="share-box">
           <code id="shareName"></code>
           <button id="copyName" class="ghost small">کپی نام میز</button>
+          <button id="copyInvite" class="ghost small">کپی لینک دعوت</button>
         </div>
       </div>
       <div id="stage" class="stage"></div>

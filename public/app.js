@@ -1,15 +1,44 @@
 const $ = (s) => document.getElementById(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const MAFIA = ['پدرخوانده', 'ساول گودمن', 'مافیای ساده'];
-const NIGHT = ['مافیا', 'دکتر', 'کارآگاه', 'لئون'];
-const groupOf = (role) => (MAFIA.includes(role) ? 'مافیا' : role);
+
+const TARGET_PROMPTS = {
+  mafia: 'چه کسی را هدف می‌گیرید؟',
+  doctor: 'چه کسی را نجات می‌دهی؟',
+  bodyguard: 'از چه کسی محافظت می‌کنی؟',
+  detective: 'از چه کسی استعلام می‌گیری؟',
+  mafiaDoctor: 'کدام عضو مافیا را نجات می‌دهی؟',
+  silencer: 'چه کسی را ساکت می‌کنی؟',
+  poisoner: 'چه کسی را مسموم می‌کنی؟',
+  negotiator: 'کدام شهروند ساده را جذب می‌کنی؟',
+  forger: 'استعلام کدام مافیا جعل شود؟',
+  reporter: 'آیا این نفر شب قبل هدف مافیا بوده؟',
+  sniper: 'به چه کسی شلیک می‌کنی؟',
+  serialKiller: 'چه کسی را حذف می‌کنی؟'
+};
 
 let ws, queue = [], reconnectTimer;
 let me = { id: '', name: '' };
 let account = null, token = '';
 let tables = [], table = null, urls = [];
+let roleCatalog = [];
+let setupPreviews = [];
+let compositionDraft = null; // null = follow server; array = host is editing
 let toastTimer, tickTimer;
 let inCall = false, wantCam = true, wantMic = true, media = null, peers = {};
+let micMeter = null, micRaf = 0;
+let relayRecorder = null, relayVideoTimer = 0, relayCanvas = null;
+let sfxOn = true;
+let lastFxKey = '';
+let chatDraft = '';
+const remoteAudio = {};
+try { sfxOn = localStorage.getItem('mf_sfx') !== '0'; } catch (e) {}
+const ICE_SERVERS = [
+  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' }
+];
 
 try { me.name = localStorage.getItem('mf_name') || ''; } catch (e) {}
 try { me.id = sessionStorage.getItem('mf_uid') || ''; } catch (e) {}
@@ -30,6 +59,74 @@ function toast(msg) {
   el.classList.remove('hide');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hide'), 2800);
+}
+
+function syncSfxBtn() {
+  const b = $('sfxBtn');
+  if (b) b.textContent = sfxOn ? 'صدا روشن' : 'صدا خاموش';
+}
+
+function playSfx(kind) {
+  if (!sfxOn) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!playSfx.ctx) playSfx.ctx = new Ctx();
+    const ctx = playSfx.ctx;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.connect(g);
+    g.connect(ctx.destination);
+    const now = ctx.currentTime;
+    const map = {
+      night: [180, 0.08, 0.22],
+      day: [420, 0.06, 0.18],
+      vote: [520, 0.05, 0.12],
+      hang: [140, 0.12, 0.35],
+      win: [660, 0.08, 0.28],
+      chat: [880, 0.03, 0.06]
+    };
+    const [freq, attack, dur] = map[kind] || map.chat;
+    o.frequency.value = freq;
+    o.type = kind === 'hang' ? 'triangle' : 'sine';
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.08, now + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    o.start(now);
+    o.stop(now + dur + 0.02);
+  } catch (e) {}
+}
+
+function maybePlayStateSfx(prev, next) {
+  if (!next) return;
+  const key = [
+    next.phase,
+    next.awake || '',
+    next.vote ? 'v' : '',
+    next.pendingLynch ? next.pendingLynch.id : '',
+    next.winner || ''
+  ].join('|');
+  if (key === lastFxKey) return;
+  const was = lastFxKey;
+  lastFxKey = key;
+  if (!was) return;
+  if (next.winner) return playSfx('win');
+  if (next.pendingLynch && !(prev && prev.pendingLynch)) return playSfx('hang');
+  if (next.vote && !(prev && prev.vote)) return playSfx('vote');
+  if (next.awake && !(prev && prev.awake)) return playSfx('night');
+  if (!next.awake && prev && prev.awake) return playSfx('day');
+}
+
+function inviteUrl(name) {
+  const u = new URL(location.href);
+  u.searchParams.set('table', name || '');
+  return u.toString();
+}
+
+function fmtLeft(endsAt, now) {
+  const ms = Math.max(0, (endsAt || 0) - (now || Date.now()));
+  const s = Math.ceil(ms / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
 function setConn(ok) {
@@ -75,8 +172,15 @@ function connect() {
     queue.forEach((m) => ws.send(m));
     queue = [];
     try {
-      const saved = sessionStorage.getItem('mf_table');
-      if (saved && me.name) send({ t: 'join', tableId: saved });
+      const params = new URLSearchParams(location.search);
+      const qTable = params.get('table');
+      if (qTable && me.name) {
+        $('jt').value = qTable;
+        send({ t: 'join', name: qTable });
+      } else {
+        const saved = sessionStorage.getItem('mf_table');
+        if (saved && me.name) send({ t: 'join', tableId: saved });
+      }
     } catch (e) {}
   };
   ws.onmessage = (e) => {
@@ -86,6 +190,8 @@ function connect() {
       me.id = msg.id;
       try { sessionStorage.setItem('mf_uid', me.id); } catch (err) {}
       urls = msg.urls || urls;
+      if (Array.isArray(msg.roles)) roleCatalog = msg.roles;
+      if (Array.isArray(msg.setups)) setupPreviews = msg.setups;
       if (msg.account) setAccount(msg.account, token);
       else if (token && !msg.account) setAccount(null, '');
       renderNet();
@@ -100,23 +206,37 @@ function connect() {
       try { sessionStorage.setItem('mf_table', msg.tableId); } catch (e) {}
       showRoom();
     } else if (msg.t === 'state') {
+      const prev = table;
       table = msg.table;
+      maybePlayStateSfx(prev, table);
       try { sessionStorage.setItem('mf_table', table.id); } catch (e) {}
+      document.body.classList.toggle('night', !!(table.phase === 'playing' && table.awake));
+      document.body.classList.toggle('day-phase', !!(table.phase === 'playing' && !table.awake));
       showRoom();
       renderRoom();
       renderStage();
       applyMedia();
+    } else if (msg.t === 'chat') {
+      if (!table) return;
+      table.chat = table.chat || [];
+      if (!table.chat.some((m) => m.id === msg.msg.id)) table.chat.push(msg.msg);
+      playSfx('chat');
+      renderRoom();
     } else if (msg.t === 'left') {
       table = null;
+      compositionDraft = null;
+      lastFxKey = '';
       try { sessionStorage.removeItem('mf_table'); } catch (e) {}
       mediaOff();
       $('stage').innerHTML = '';
-      document.body.classList.remove('night');
+      document.body.classList.remove('night', 'day-phase');
       $('room').classList.add('hide');
       $('lobby').classList.remove('hide');
       renderTables();
     } else if (msg.t === 'error') {
       toast(msg.message || 'خطایی رخ داد.');
+    } else if (msg.t === 'av') {
+      onRelayPacket(msg);
     } else if (msg.t === 'ev' && msg.topic === 'sig') {
       onSignal(msg.data);
     }
@@ -157,11 +277,15 @@ function setAccount(user, tok) {
 
 function renderNet() {
   const hint = $('netHint');
+  const secureNote = mediaSecure()
+    ? '<div style="margin-top:8px;color:var(--ok)">آدرس فعلی امن است؛ وب‌کم و صدا باید کار کند.</div>'
+    : '<div class="ghost-banner" style="margin-top:10px">برای وب‌کم/میکروفون لینک https تانل Cloudflare را باز کنید. آدرس‌های http مثل ۱۹۲.۱۶۸ توسط مرورگر مسدود می‌شوند.</div>';
   if (!urls.length) {
-    hint.textContent = 'برای ورود از دستگاه دیگر، همین صفحه را با IP این سیستم باز کنید.';
+    hint.innerHTML = 'برای ورود از دستگاه دیگر از لینک https تانل استفاده کنید.' + secureNote;
     return;
   }
-  hint.innerHTML = 'ورود از دستگاه دیگر در همین شبکه: ' + urls.map((u) => '<b>' + esc(u) + '</b>').join(' یا ');
+  hint.innerHTML = 'فقط برای شبکهٔ خانگی (بدون وب‌کم): ' + urls.map((u) => '<b>' + esc(u) + '</b>').join(' یا ') +
+    '<br>برای وب‌کم و اینترنت: لینک https تانل Cloudflare را بدهید.' + secureNote;
 }
 
 function showRoom() {
@@ -243,11 +367,13 @@ function renderStage() {
       tile.className = 'tile';
       tile.dataset.pid = p.id;
       tile.innerHTML = `<video playsinline autoplay ${p.id === me.id ? 'muted' : ''}></video>
+        <img class="relay-cam" alt="">
         <div class="sleep-label">شهر خواب است</div>
         <div class="tile-meta"><span class="tile-name"></span><span class="tile-flags"></span></div>`;
       stage.appendChild(tile);
     }
     const video = tile.querySelector('video');
+    const img = tile.querySelector('.relay-cam');
     tile.classList.toggle('me', p.id === me.id);
     tile.classList.toggle('speak', speakerId === p.id);
     tile.classList.toggle('dead', !p.host && table.phase === 'playing' && p.alive === false);
@@ -264,14 +390,73 @@ function renderStage() {
     tile.querySelector('.tile-flags').innerHTML = flags.map((f) => `<span class="badge">${esc(f)}</span>`).join('');
     if (p.id === me.id && media) {
       if (video.srcObject !== media) video.srcObject = media;
-    } else if (peers[p.id] && peers[p.id].stream) {
+      video.style.display = 'block';
+      img.style.display = 'none';
+    } else if (peerHasLiveVideo(peers[p.id]) || (peers[p.id] && peers[p.id].stream && peers[p.id].stream.getVideoTracks().length)) {
       if (video.srcObject !== peers[p.id].stream) video.srcObject = peers[p.id].stream;
+      video.style.display = 'block';
+      img.style.display = 'none';
+    } else if (img.dataset.hasFrame === '1') {
+      video.style.display = 'none';
+      img.style.display = 'block';
     }
     video.style.visibility = canSee ? 'visible' : 'hidden';
+    img.style.visibility = canSee ? 'visible' : 'hidden';
   }
   [...stage.children].forEach((el) => {
     if (!ids.has(el.dataset.pid)) el.remove();
   });
+}
+
+function iAmAwake(mine) {
+  if (!table || !mine || !table.awake) return false;
+  const groups = table.nightGroups || [];
+  // سرور فقط به کسانی که در گروه بیدارند canSpeak/canShow می‌دهد؛ نقش خود بازیکن را با awake چک می‌کنیم
+  if (mine.team === 'mafia' && table.awake === 'mafia') return true;
+  return mine.roleId === table.awake;
+}
+
+function targetPrompt(awakeId, roleId) {
+  return TARGET_PROMPTS[awakeId] || TARGET_PROMPTS[roleId] || 'چه کسی را هدف می‌گیری؟';
+}
+
+function getCompositionDraft() {
+  if (compositionDraft) return compositionDraft;
+  if (table.customRoles && table.customRoles.length) return table.customRoles.slice();
+  return (table.defaultSetup || []).slice();
+}
+
+function renderCompositionEditor() {
+  const catalog = table.roleCatalog || roleCatalog;
+  if (!catalog.length) return '<p class="muted">فهرست نقش‌ها هنوز نیامده است.</p>';
+  const n = Math.max(4, table.players.length || table.max);
+  const draft = getCompositionDraft();
+  const counts = {};
+  for (const id of draft) counts[id] = (counts[id] || 0) + 1;
+  let html = `<div class="card"><h2>ترکیب نقش‌ها</h2>
+    <p class="muted">کلیک = اضافه · راست‌کلیک = کم. تعداد نقش‌ها باید با بازیکن‌های نشسته‌شده یکی باشد (پیش‌نویس: ${draft.length} · نشسته: ${table.players.length} · ظرفیت: ${table.max}).</p>
+    <div class="muted" style="margin-bottom:8px">پیش‌نویس: ${esc((() => {
+      const c = {};
+      for (const id of draft) {
+        const r = catalog.find((x) => x.id === id);
+        const name = r ? r.name : id;
+        c[name] = (c[name] || 0) + 1;
+      }
+      return Object.keys(c).map((k) => (c[k] > 1 ? c[k] + '× ' : '') + k).join('، ') || 'خالی';
+    })())}</div>
+    <div class="choice-grid">`;
+  for (const r of catalog) {
+    const cnt = counts[r.id] || 0;
+    html += `<button type="button" class="ghost small" data-role-add="${esc(r.id)}" title="${esc(r.description)}">${esc(r.name)}${cnt ? ' · ' + cnt : ''}</button>`;
+  }
+  html += `</div>
+    <div class="choice-grid" style="margin-top:10px">
+      <button id="compDefault" class="ghost">ترکیب پیش‌فرض ${n} نفر</button>
+      <button id="compClear" class="ghost">پاک کردن</button>
+      <button id="compSave" class="wine">ذخیره ترکیب</button>
+      <button id="compUseServerDefault" class="ghost">بازگشت به پیش‌فرض سرور</button>
+    </div></div>`;
+  return html;
 }
 
 function renderRoom() {
@@ -287,82 +472,167 @@ function renderRoom() {
   document.body.classList.toggle('night', night);
 
   let html = '';
+  if (table.youAreSpectator) {
+    html += `<div class="ghost-banner">حالت تماشاگر: نقش ندارید، رأی نمی‌دهید، شب‌های مخفی را نمی‌شنوید؛ فقط روز و آمار عمومی را می‌بینید.</div>`;
+  }
   if (mine && playing && mine.alive === false) {
-    html += `<div class="ghost-banner">شما روح هستید. بقیهٔ بازی را می‌بینید، اما حرف نمی‌زنید و رأی نمی‌دهید. شب جلسهٔ مافیا را نمی‌شنوید.</div>`;
+    html += `<div class="ghost-banner">شما روح هستید. بقیهٔ بازی را می‌بینید، اما حرف نمی‌زنید و رأی نمی‌دهید. شب جلسهٔ مخفی را نمی‌شنوید.</div>`;
+  }
+  if (mine && playing && mine.silenced && !night) {
+    html += `<div class="ghost-banner">امروز ساکت هستید و نمی‌توانید صحبت کنید.</div>`;
   }
   if (playing) {
     const left = remainMs();
-    html += `<div class="phase ${night ? 'night' : 'day'}">${night ? 'شب' : 'روز'}
+    html += `<div class="phase ${night ? 'night' : 'day'} phase-anim">${night ? ('شب' + (table.awakeLabel ? ' · ' + esc(table.awakeLabel) : '')) : 'روز'}
       ${table.announce ? `<div class="sub">${esc(table.announce)}</div>` : ''}
-      ${table.floor && !night ? `<div class="sub">ناطق: ${esc(table.floor.speakerName || '')} · <span id="speechTimer" class="timer">${fmtTime(left)}</span></div>` : ''}
+      ${table.floor && !night ? `<div class="sub">${table.floor.defense ? 'دفاع' : 'ناطق'}: ${esc(table.floor.speakerName || '')} · <span id="speechTimer" class="timer">${fmtTime(left)}</span></div>` : ''}
       ${table.winner ? `<div class="win">${esc(table.winner)}</div>` : ''}
     </div>`;
   } else {
-    html += `<div class="card muted">نام این میز را به بازیکن‌ها بدهید تا وارد شوند. از ۴ تا ${table.max} نفر. با شروع بازی هر کس یک نقش تصادفی می‌گیرد که قفل می‌شود و عوض نمی‌شود.${table.autoStart ? ' با پر شدن میز نقش‌ها خودکار پخش می‌شوند.' : ''}</div>`;
+    html += `<div class="card muted">نام این میز را به بازیکن‌ها بدهید یا لینک دعوت را بفرستید. از ۴ تا ${table.max} نفر. با شروع بازی نقش‌ها قفل می‌شوند.${table.autoStart ? ' با پر شدن میز نقش‌ها خودکار پخش می‌شوند.' : ''}</div>`;
+  }
+  if (table.stats && table.winner) {
+    const st = table.stats;
+    html += `<div class="card stats-card"><h2>آمار پایان بازی</h2>
+      <p class="muted">${esc(st.winner)} · مدت: ${esc(st.durationLabel)} · شب‌ها: ${st.nightCount}</p>
+      ${st.townVoteAccuracy != null ? `<p class="muted">دقت رأی شهروندان در آخرین نظرسنجی: ${st.townVoteAccuracy}٪ (${st.correctTownVotes} از ${st.townVoters})</p>` : ''}
+      <div class="players">` + (st.reveal || []).map((p) => `
+        <div class="player ${p.alive ? '' : 'dead'}">
+          <div class="who">${avatar(p.name)}<div><b>${esc(p.name)}</b>${p.bot ? ' · ربات' : ''}
+            <div class="muted">${esc(p.role)} · ${esc(p.team)} · ${p.alive ? 'زنده' : 'حذف‌شده'}</div></div></div>
+        </div>`).join('') + `</div></div>`;
   }
 
   html += '<div class="layout"><div>';
 
   if (mine && playing && mine.role) {
-    const mafia = MAFIA.includes(mine.role);
+    const mafia = mine.team === 'mafia';
     html += `<div class="role-card ${mafia ? 'mafia' : ''}">
       <div class="kicker">${mine.alive === false ? 'نقش شما (روح ناظر)' : 'نقش مخفی شما — قفل‌شده'}</div>
       <div class="role-name">${esc(mine.role)}</div>
       <div class="muted">${esc(mine.desc || '')}</div>
-      <div class="muted">این نقش تصادفی است و تا پایان این دست عوض نمی‌شود.</div>
       ${table.mates && table.mates.length ? `<div class="muted">هم‌تیمی‌ها: ${table.mates.map(esc).join('، ')}</div>` : ''}
-      <div class="muted">${mine.alive ? 'زنده‌اید' : 'از بازی خارج شده‌اید، اما می‌توانید بقیه را ببینید'}</div>
+      <div class="muted">${mine.alive ? 'زنده‌اید' : 'روح ناظر'} ${mine.silenced ? '· ساکت' : ''}${mine.roleId === 'mayor' ? ' · رأی شما دو رأی است' : ''}</div>
       ${mine.inquiry ? `<div class="muted">استعلام ${esc(mine.inquiry.targetName)}: ${esc(mine.inquiry.result)}</div>` : ''}
+      ${mine.reporterResult ? `<div class="muted">خبرنگار درباره ${esc(mine.reporterResult.targetName)}: ${esc(mine.reporterResult.answer)}</div>` : ''}
     </div>`;
+    if (mine.roleId === 'willmaker' && mine.alive) {
+      html += `<div class="card"><h2>وصیت</h2>
+        <p class="muted">اگر با رأی روز حذف شوید این متن برای همه خوانده می‌شود.</p>
+        <div class="field"><input id="willText" maxlength="120" value="${esc(mine.willPending || '')}" placeholder="پیام کوتاه وصیت"></div>
+        <button id="saveWill" class="wine">ذخیره وصیت</button></div>`;
+    }
   } else if (host && playing) {
     html += `<div class="role-card"><div class="kicker">نمای گرداننده</div><div class="role-name">ناظر میز</div>
-      <div class="muted">صوت و تصویر همه را می‌شنوید و می‌بینید؛ از جمله جلسهٔ شب مافیا. نقش بازیکن‌ها قفل است.</div>
+      <div class="muted">صوت و تصویر همه را می‌شنوید و می‌بینید؛ از جمله جلسهٔ شب مافیا.</div>
       ${table.composition ? `<div class="muted">ترکیب این دست: ${esc(table.composition)}</div>` : ''}
       ${table.inquiry ? `<div class="muted">استعلام کارآگاه از ${esc(table.inquiry.targetName)}: ${esc(table.inquiry.result)}</div>` : ''}
+      ${table.nightLog ? `<div class="muted">آخرین شب: ${esc(table.nightLog)}</div>` : ''}
     </div>`;
   }
 
   if (playing && !night) {
     html += `<div class="card"><h2>صحبت صبح</h2>
-      <p class="muted">در روز همهٔ زنده‌ها همدیگر را می‌بینند و می‌شنوند. اگر گرداننده نوبت بدهد، فقط ناطق میکروفون دارد و بقیه می‌توانند به او وقت اضافه بدهند.</p>`;
+      <p class="muted">در روز همهٔ زنده‌ها همدیگر را می‌بینند و می‌شنوند. اگر گرداننده نوبت بدهد، فقط ناطق میکروفون دارد.</p>`;
     if (table.floor) {
       html += `<div class="muted">وقت باقی‌مانده: <b id="speechTimer2">${fmtTime(remainMs())}</b> · وقت اضافه: ${table.floor.extraCount || 0}</div>`;
       if (host) html += `<div class="choice-grid" style="margin-top:8px"><button id="grantExtra" class="wine">وقت اضافه +۲۰ثانیه</button><button id="endFloor" class="ghost">بحث آزاد</button></div>`;
       else if (mine && mine.alive && table.floor.speakerId === me.id) html += `<div class="choice-grid" style="margin-top:8px"><button id="requestExtra" class="wine">درخواست وقت اضافه</button></div>`;
-      else if (mine && mine.alive && table.floor.speakerId !== me.id) html += `<div class="choice-grid" style="margin-top:8px"><button id="grantExtra" ${table.floor.grants && table.floor.grants[me.id] ? 'disabled' : ''}>وقت اضافه به ${esc(table.floor.speakerName)}</button></div>`;
+      else if (mine && mine.alive && table.floor.speakerId !== me.id && !mine.silenced) html += `<div class="choice-grid" style="margin-top:8px"><button id="grantExtra" ${table.floor.grants && table.floor.grants[me.id] ? 'disabled' : ''}>وقت اضافه به ${esc(table.floor.speakerName)}</button></div>`;
     } else if (host) {
       html += `<p class="muted">برای دفاع یا نطق، نوبت را به یک بازیکن بدهید.</p>`;
-    } else if (mine && mine.alive) {
+    } else if (mine && mine.alive && !mine.silenced) {
       html += `<button id="raiseHand" class="${mine.hand ? 'wine' : 'ghost'}">${mine.hand ? 'دست پایین' : 'دست بلند کن'}</button>`;
     }
+    if (host && !table.vote && !table.pendingLynch) {
+      html += `<div class="choice-grid" style="margin-top:12px"><button id="voteStart" class="wine">شروع نظرسنجی اعدام</button></div>
+        <p class="muted">وقتی شهر روی یک نفر شک دارد، نظرسنجی را باز کنید تا همه رأی بدهند.</p>`;
+    }
     html += `</div>`;
-  } else if (playing && table.awake === 'مافیا' && (host || (mine && mine.alive && MAFIA.includes(mine.role)))) {
-    html += `<div class="card"><h2>جلسهٔ شب مافیا</h2><p class="muted">فقط اعضای مافیا و گرداننده همدیگر را می‌شنوند. شهروندان و روح‌ها این جلسه را نمی‌شنوند.</p></div>`;
+  } else if (playing && table.awake === 'mafia' && (host || (mine && mine.alive && mine.team === 'mafia'))) {
+    html += `<div class="card"><h2>جلسهٔ شب مافیا</h2><p class="muted">فقط اعضای مافیا و گرداننده همدیگر را می‌شنوند.</p></div>`;
   }
 
-  if (table.vote) {
-    html += `<div class="card"><h2>رأی‌گیری</h2>` + alive.map((p) => `
-      <div class="vote-row">
-        <div class="who">${avatar(p.name)}<span>${esc(p.name)}</span></div>
-        <div class="bar"><i style="width:${(p.votes || 0) * 100 / Math.max(1, alive.length)}%"></i></div>
-        <div class="row" style="flex:0">
-          <b>${p.votes || 0}</b>
-          ${mine && mine.alive ? `<button class="small ${mine.vt === p.id ? 'wine' : 'ghost'}" data-vote="${esc(p.id)}">${mine.vt === p.id ? 'رأی شما' : 'رأی'}</button>` : ''}
+  if (table.pendingLynch) {
+    const defLeft = table.defense ? fmtLeft(table.defense.endsAt, table.now) : '';
+    html += `<div class="card poll-card"><h2>نتیجه نظرسنجی · دفاع</h2>
+      <p class="muted">بیشترین رأی: <b>${esc(table.pendingLynch.name)}</b> با ${table.pendingLynch.votes} رأی.
+      ${table.defense ? ` وقت دفاع باقی‌مانده: <b id="defenseTimer">${defLeft}</b>.` : ' وقت دفاع تمام شده.'}</p>`;
+    if (mine && mine.roleId === 'judge' && mine.alive && !mine.judgeUsed) {
+      html += `<button id="judgeVeto" class="wine">قاضی: ابطال این نظرسنجی</button>`;
+    }
+    if (host) html += `<div class="choice-grid" style="margin-top:8px">
+      <button id="exec" class="wine">تأیید اعدام</button>
+      <button id="execForce" class="ghost">اعدام فوری</button>
+      <button id="cancelVote" class="ghost">لغو</button>
+    </div>`;
+    html += `</div>`;
+  }
+
+  if (table.vote && table.poll) {
+    const poll = table.poll;
+    const lead = poll.byTarget[0];
+    html += `<div class="card poll-card">
+      <h2>نظرسنجی اعدام</h2>
+      <p class="muted">چه کسی امروز از شهر حذف شود؟ بعد از تایمر یا با بستن گرداننده، نفر پیشتاز وقت دفاع می‌گیرد.</p>
+      <div class="poll-meta">
+        <span>زمان: <b id="pollTimer">${fmtLeft(poll.endsAt, table.now)}</b></span>
+        <span>رأی داده‌اند: <b>${poll.voted}</b> از <b>${poll.total}</b></span>
+        <span>بدون رأی: <b>${poll.abstain}</b></span>
+        ${lead && lead.votes ? `<span>پیشتاز: <b>${esc(lead.name)}</b> (${lead.votes} · ${lead.pct}٪)</span>` : '<span>هنوز رأیی ثبت نشده</span>'}
+      </div>`;
+    if (mine && mine.alive) {
+      html += `<div class="choice-grid" style="margin-bottom:10px">
+        <button id="abstainVote" class="ghost small ${!mine.vt ? 'wine' : ''}">بدون رأی / انصراف</button>
+      </div>`;
+    }
+    html += poll.byTarget.map((row) => {
+      const p = alive.find((x) => x.id === row.id);
+      const isMine = mine && mine.vt === row.id;
+      return `<div class="vote-row poll-row ${isMine ? 'picked' : ''}">
+        <div class="who">${avatar(row.name)}
+          <div>
+            <span>${esc(row.name)}${p && p.voteWeight === 2 ? ' · شهردار' : ''}</span>
+            ${row.voters && row.voters.length ? `<div class="muted poll-voters">${row.voters.map(esc).join('، ')}</div>` : ''}
+          </div>
         </div>
-      </div>`).join('') + `</div>`;
+        <div class="poll-score">
+          <div class="bar"><i style="width:${row.pct}%"></i></div>
+          <b>${row.votes}</b>
+          <span class="muted">${row.pct}٪</span>
+        </div>
+        <div class="row" style="flex:0">
+          ${mine && mine.alive && row.id !== me.id
+            ? `<button class="small ${isMine ? 'wine' : 'ghost'}" data-vote="${esc(row.id)}">${isMine ? 'رأی شما' : 'رأی به حذف'}</button>`
+            : ''}
+        </div>
+      </div>`;
+    }).join('');
+    if (poll.pending && poll.pending.length) {
+      html += `<p class="muted" style="margin-top:10px">هنوز رأی نداده‌اند: ${poll.pending.map(esc).join('، ')}</p>`;
+    }
+    if (host) {
+      html += `<div class="choice-grid" style="margin-top:12px">
+        <button id="exec" class="wine">بستن نظرسنجی و اعلام نتیجه</button>
+        <button id="cancelVote" class="ghost">لغو نظرسنجی</button>
+      </div>`;
+    }
+    html += `</div>`;
   }
 
   if (playing && host) {
-    const roles = [...new Set(table.players.map((p) => groupOf(p.role)).filter((r) => NIGHT.includes(r)))];
-    html += `<div class="card"><h2>بیدار کردن نقش‌ها</h2><div class="choice-grid">` +
-      roles.map((r) => `<button class="${table.awake === r ? 'wine' : 'ghost'}" data-wake="${esc(r)}">${esc(r)}</button>`).join('') +
-      `<button class="${table.awake ? 'ghost' : 'wine'}" data-wake="">همه بخوابند</button></div></div>`;
-  } else if (playing && mine && mine.alive && table.awake && groupOf(mine.role) === table.awake) {
-    const q = mine.role === 'دکتر' ? 'چه کسی را درمان می‌کنی؟'
-      : mine.role === 'کارآگاه' ? 'از چه کسی استعلام می‌گیری؟'
-      : mine.role === 'لئون' ? 'به چه کسی شلیک می‌کنی؟'
-      : 'چه کسی را هدف می‌گیرید؟';
-    html += `<div class="card"><h2>نوبت توست</h2><p class="muted">${q}</p><div class="choice-grid">` +
+    const groups = table.nightGroups || [];
+    html += `<div class="card"><h2>بیدار کردن نقش‌ها</h2>
+      <p class="muted">می‌توانید دستی بیدار کنید، «گروه بعدی» بزنید، یا شب خودکار (حدود ۱۲ثانیه برای هر گروه).</p>
+      <div class="choice-grid">` +
+      groups.map((g) => `<button class="${table.awake === g.id ? 'wine' : 'ghost'}" data-wake="${esc(g.id)}">${esc(g.label)}</button>`).join('') +
+      `<button class="${table.awake ? 'ghost' : 'wine'}" data-wake="">همه بخوابند</button>
+      <button id="wakeNext" class="ghost">گروه بعدی</button>
+      ${table.nightAuto ? '<button id="stopAutoNight" class="wine">توقف شب خودکار</button>' : '<button id="autoNight" class="ghost">شب خودکار</button>'}
+      </div></div>`;
+  } else if (playing && mine && mine.alive && iAmAwake(mine)) {
+    const q = targetPrompt(table.awake, mine.roleId);
+    html += `<div class="card"><h2>نوبت توست</h2><p class="muted">${esc(q)}</p><div class="choice-grid">` +
       alive.map((p) => `<button class="${mine.target === p.id ? 'wine' : 'ghost'}" data-target="${esc(p.id)}">${esc(p.name)}${mine.target === p.id ? ' ✓' : ''}</button>`).join('') +
       `</div></div>`;
   } else if (playing && mine && table.awake && mine.alive) {
@@ -371,11 +641,61 @@ function renderRoom() {
     html += `<div class="card muted">شب است. به‌عنوان روح جلسهٔ مخفی را نمی‌شنوید؛ صبح دوباره تصویر و صدا را می‌بینید.</div>`;
   }
 
+  if (host && !playing) {
+    html += renderCompositionEditor();
+    html += `<div class="card"><h2>ربات تست</h2>
+      <p class="muted">برای تست تنهایی میز را با ربات پر کنید. ربات‌ها در رأی و شب هدف تصادفی می‌زنند. الان ${table.botCount || 0} ربات.</p>
+      <div class="choice-grid">
+        <button id="addBots1" class="ghost">+۱ ربات</button>
+        <button id="addBots3" class="ghost">+۳ ربات</button>
+        <button id="fillBots" class="wine">پر کردن تا ظرفیت</button>
+        <button id="clearBots" class="ghost">حذف ربات‌ها</button>
+      </div></div>`;
+  }
+
+  if ((table.nightHistory && table.nightHistory.length) || host) {
+    const hist = table.nightHistory || [];
+    if (hist.length) {
+      html += `<div class="card"><h2>تاریخچه شب</h2><div class="night-log">` +
+        hist.slice().reverse().map((h, i) => `<div class="night-log-item"><b>شب ${hist.length - i}</b> · ${esc(h.text)}</div>`).join('') +
+        `</div></div>`;
+    }
+  }
+
+  html += `<div class="card notes-card"><h2>یادداشت میز</h2>
+    <p class="muted">${host ? 'هر چی لازم است اینجا بنویس؛ همه سر میز می‌بینند (مثلاً دیشب امیر کشته شد).' : 'یادداشت‌های گرداننده:'}</p>`;
+  if (host) {
+    html += `<textarea id="hostNotes" maxlength="2000" rows="5" placeholder="مثلاً: دیشب امیر کشته شد…">${esc(table.hostNotes || '')}</textarea>
+      <div class="choice-grid" style="margin-top:8px"><button id="saveNotes" class="wine">ذخیره یادداشت</button></div>`;
+  } else {
+    html += table.hostNotes
+      ? `<div class="notes-body">${esc(table.hostNotes).replace(/\n/g, '<br>')}</div>`
+      : `<div class="muted">هنوز یادداشتی نوشته نشده.</div>`;
+  }
+  html += `</div>`;
+
+  html += `<div class="card chat-card"><h2>چت ${night ? 'شب (گروه بیدار)' : 'روز'}</h2>
+    <div id="chatLog" class="chat-log">` +
+    ((table.chat && table.chat.length) ? table.chat.map((m) => `
+      <div class="chat-line ${m.scope === 'system' ? 'sys' : ''} ${m.ghost ? 'ghost-msg' : ''}">
+        <b>${esc(m.name)}</b>${m.scope === 'night' ? ' <span class="badge">شب</span>' : ''}
+        <span>${esc(m.text)}</span>
+      </div>`).join('') : '<div class="muted">هنوز پیامی نیست.</div>') +
+    `</div>
+    <div class="chat-compose">
+      <input id="chatInput" maxlength="200" value="${esc(chatDraft)}" placeholder="${night ? 'پیام به گروه بیدار…' : 'پیام عمومی روز…'}">
+      <button id="chatSend" class="wine small">ارسال</button>
+    </div></div>`;
+
+  if (table.spectators && table.spectators.length) {
+    html += `<div class="card muted">تماشاگران: ${table.spectators.map((s) => esc(s.name)).join('، ')}</div>`;
+  }
+
   html += `<div class="card"><h2>بازیکنان</h2><div class="players">` +
     (table.players.length ? table.players.map((p) => `
       <div class="player ${p.id === me.id ? 'me' : ''} ${playing && !p.alive ? 'dead' : ''}">
-        <div class="who">${avatar(p.name)}<div><b>${esc(p.name)}</b>${p.id === me.id ? ' <span class="muted">(شما)</span>' : ''}
-          <div class="muted">${p.online === false ? 'آفلاین' : 'حاضر'}${playing && !p.alive ? ' · روح ناظر' : ''}${p.mate ? ' · هم‌تیمی' : ''}${p.hand ? ' · دست بلند' : ''}</div></div></div>
+        <div class="who">${avatar(p.name)}<div><b>${esc(p.name)}</b>${p.id === me.id ? ' <span class="muted">(شما)</span>' : ''}${p.bot ? ' <span class="badge">ربات</span>' : ''}
+          <div class="muted">${p.online === false ? 'آفلاین' : 'حاضر'}${playing && !p.alive ? ' · روح ناظر' : ''}${p.mate ? ' · هم‌تیمی' : ''}${p.hand ? ' · دست بلند' : ''}${p.silenced ? ' · ساکت' : ''}${p.poisoned ? ' · مسموم' : ''}</div></div></div>
         <div class="actions">
           ${host && playing && p.alive && !table.awake ? `<button class="small ${table.floor && table.floor.speakerId === p.id ? 'wine' : 'ghost'}" data-floor="${esc(p.id)}">نوبت صحبت</button>` : ''}
           ${host && playing ? `<span class="badge">${esc(p.role || '')}</span>${p.targetName ? `<span class="muted">⟵ ${esc(p.targetName)}</span>` : ''}<button class="ghost small" data-kill="${esc(p.id)}">${p.alive ? 'حذف' : 'زنده کن'}</button>` : ''}
@@ -385,17 +705,24 @@ function renderRoom() {
     `</div></div></div>`;
 
   html += '<div>';
+  const canSpeakNow = !!(table.media && table.media.canSpeak);
+  const webrtcOk = Object.values(peers).filter((p) => p.pc && p.pc.connectionState === 'connected').length;
   html += `<div class="card">
     <h2>تصویر و صدا</h2>
+    ${!mediaSecure() ? `<div class="ghost-banner">برای وب‌کم باید لینک https تانل را باز کنید؛ آدرس‌هایی مثل ۱۹۲.۱۶۸ کار نمی‌کنند.</div>` : ''}
     <div class="media-bar">
-      <button id="vc" class="${inCall ? 'ghost' : 'wine'}">${inCall ? 'خروج از تماس' : 'ورود با وب‌کم و صدا'}</button>
+      <button id="vc" class="${inCall ? 'ghost' : 'wine'}" ${!mediaSecure() && !inCall ? 'disabled' : ''}>${inCall ? 'خروج از تماس' : 'ورود با وب‌کم و صدا'}</button>
       ${inCall ? `<button id="togMic" class="${wantMic ? '' : 'ghost'}">${wantMic ? 'میکروفون روشن' : 'میکروفون خاموش'}</button>
-      <button id="togCam" class="${wantCam ? '' : 'ghost'}">${wantCam ? 'دوربین روشن' : 'دوربین خاموش'}</button>` : ''}
+      <button id="togCam" class="${wantCam ? '' : 'ghost'}">${wantCam ? 'دوربین روشن' : 'دوربین خاموش'}</button>
+      <button id="reconnectAv" class="ghost">اتصال مجدد صوت</button>` : ''}
     </div>
+    ${inCall ? `<div class="mic-meter"><i id="micLevel"></i></div>
+      <p class="muted">${wantMic && canSpeakNow ? 'میکروفون در حال ارسال است.' : (wantMic ? 'میکروفون به‌خاطر قوانین بازی فعلاً بسته است.' : 'میکروفون دستی خاموش است.')}
+      <br>تماس: ${1 + Object.keys(peers).length} نفر · WebRTC وصل: ${webrtcOk} · ${Object.values(peers).map((p) => p.pc.connectionState || '?').join('، ') || 'منتظر نفر بعد'}</p>` : ''}
     <p class="muted">${inCall
-      ? (night ? (table.awake === 'مافیا' ? 'شب مافیا: فقط مافیا و گرداننده این تماس را می‌شنوند.' : 'در شب فقط گروه بیدار و گرداننده صدا دارند.')
-        : 'صبح: وب‌کم و صدا برای زنده‌ها و گرداننده باز است.')
-      : 'برای دیدن چهره و شنیدن صدا وارد تماس شوید. روی localhost یا https میکروفون و دوربین کار می‌کند.'}</p>
+      ? (night ? (table.awake === 'mafia' ? 'شب مافیا: فقط مافیا و گرداننده.' : 'شب: فقط گروه بیدار و گرداننده.')
+        : 'صبح: وب‌کم و صدا برای زنده‌ها و گرداننده.')
+      : (mediaSecure() ? 'روی https هستید. Allow را بزنید؛ همه باید وارد تماس شوند.' : 'لینک https تانل را باز کنید.')}</p>
   </div>`;
 
   if (!host && !mine && !playing) {
@@ -406,19 +733,21 @@ function renderRoom() {
     html += `<div class="card"><h2>کنترل گرداننده</h2><div class="choice-grid">`;
     if (!playing) html += `<button id="start" class="wine" ${table.players.length < 4 ? 'disabled' : ''}>پخش نقش‌های قفل‌شده و شروع</button>`;
     else {
-      html += `<button id="nightEnd">نتیجه‌ی شب</button><button id="voteStart">شروع رأی‌گیری</button>`;
-      if (table.vote) html += `<button id="exec" class="wine">اعلام اعدام</button>`;
+      html += `<button id="nightEnd">نتیجه‌ی شب</button>`;
+      if (!table.vote && !table.pendingLynch && !table.awake) html += `<button id="voteStart">شروع نظرسنجی اعدام</button>`;
+      if (table.vote && !table.pendingLynch) html += `<button id="exec" class="wine">اعلام نتیجه نظرسنجی</button>`;
       html += `<button id="reset" class="ghost">پایان بازی و بازگشت به لابی میز</button>`;
     }
     html += `<button id="close" class="ghost">بستن میز</button></div>`;
-    if (!playing) html += `<p class="muted">حداقل ۴ و حداکثر ${table.max} نفر. الان ${table.players.length} نفر نشسته‌اند. نقش‌ها تصادفی‌اند و بعد از شروع قفل می‌شوند.</p>`;
+    if (!playing) {
+      const preview = table.setupPreview;
+      html += `<p class="muted">حداقل ۴ و حداکثر ${table.max} نفر. الان ${table.players.length} نفر نشسته‌اند.
+        ${preview && preview.summary ? ' ترکیب پیش‌فرض این ظرفیت: ' + esc(preview.summary) : ''}
+        ${table.customRoles && table.customRoles.length ? ' · ترکیب سفارشی فعال است (' + table.customRoles.length + ' نقش).' : ''}</p>`;
+    }
     html += `</div>`;
   } else if (mine) {
-    html += `<div class="card">`;
-    if (playing && mine.role === 'شهردار' && mine.alive && !mine.mayorUsed && table.vote) {
-      html += `<button id="mayor" class="wine">لغو اعدام امروز</button>`;
-    }
-    html += `<button id="leave" class="ghost">${playing && !mine.alive ? 'ترک تماشا' : 'ترک میز'}</button></div>`;
+    html += `<div class="card"><button id="leave" class="ghost">${playing && !mine.alive ? 'ترک تماشا' : 'ترک میز'}</button></div>`;
   }
 
   html += '</div></div>';
@@ -431,19 +760,111 @@ function bindRoom() {
   on('vc', () => (inCall ? mediaOff() : mediaOn()));
   on('togMic', () => { wantMic = !wantMic; applyMedia(); publishMedia(); renderRoom(); renderStage(); });
   on('togCam', () => { wantCam = !wantCam; applyMedia(); publishMedia(); renderRoom(); renderStage(); });
+  on('reconnectAv', () => {
+    for (const id in peers) {
+      try { peers[id].pc.close(); } catch (e) {}
+      if (peers[id].au) peers[id].au.remove();
+      delete peers[id];
+    }
+    send({ t: 'sig', data: { f: me.id, k: 'h' } });
+    startRelay();
+    toast('در حال اتصال مجدد صوت/تصویر…');
+  });
   on('sit', () => send({ t: 'sit' }));
   on('start', () => send({ t: 'start' }));
   on('nightEnd', () => send({ t: 'resolveNight' }));
   on('voteStart', () => send({ t: 'startVote' }));
   on('exec', () => send({ t: 'execute' }));
+  on('execForce', () => send({ t: 'execute', force: true }));
+  on('cancelVote', () => send({ t: 'cancelVote' }));
+  on('abstainVote', () => send({ t: 'vote', abstain: true }));
   on('reset', () => send({ t: 'endGame' }));
-  on('mayor', () => send({ t: 'mayor' }));
+  on('judgeVeto', () => send({ t: 'judge' }));
+  on('saveWill', () => {
+    const el = $('willText');
+    send({ t: 'setWill', text: el ? el.value : '' });
+  });
+  on('saveNotes', () => {
+    const el = $('hostNotes');
+    send({ t: 'setNotes', text: el ? el.value : '' });
+    toast('یادداشت ذخیره شد.');
+  });
+  const notesEl = $('hostNotes');
+  if (notesEl) {
+    notesEl.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        const btn = $('saveNotes');
+        if (btn) btn.click();
+      }
+    });
+  }
   on('leave', () => send({ t: 'leave' }));
   on('close', () => { if (confirm('میز بسته شود؟')) send({ t: 'close' }); });
   on('raiseHand', () => send({ t: 'raiseHand' }));
   on('requestExtra', () => send({ t: 'requestExtra' }));
   on('grantExtra', () => send({ t: 'grantExtra' }));
   on('endFloor', () => send({ t: 'endFloor' }));
+  on('wakeNext', () => send({ t: 'wakeNext' }));
+  on('autoNight', () => send({ t: 'autoNight' }));
+  on('stopAutoNight', () => send({ t: 'stopAutoNight' }));
+  on('addBots1', () => send({ t: 'addBots', count: 1 }));
+  on('addBots3', () => send({ t: 'addBots', count: 3 }));
+  on('fillBots', () => send({ t: 'addBots', count: Math.max(1, table.max - table.players.length) }));
+  on('clearBots', () => send({ t: 'clearBots' }));
+  on('chatSend', () => {
+    const el = $('chatInput');
+    const text = el ? el.value.trim() : '';
+    if (!text) return;
+    chatDraft = '';
+    send({ t: 'chat', text });
+    if (el) el.value = '';
+  });
+  const chatInput = $('chatInput');
+  if (chatInput) {
+    chatInput.oninput = () => { chatDraft = chatInput.value; };
+    chatInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const btn = $('chatSend');
+        if (btn) btn.click();
+      }
+    });
+  }
+  const chatLog = $('chatLog');
+  if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
+  on('compDefault', () => {
+    compositionDraft = (table.defaultSetup && table.defaultSetup.length) ? table.defaultSetup.slice() : [];
+    renderRoom();
+  });
+  on('compClear', () => { compositionDraft = []; renderRoom(); });
+  on('compSave', () => {
+    const draft = getCompositionDraft();
+    if (!draft.length) return toast('اول نقش اضافه کن یا ترکیب پیش‌فرض را بگذار.');
+    if (table.players.length >= 4 && draft.length !== table.players.length) {
+      return toast('تعداد نقش‌ها باید با تعداد بازیکن نشسته (' + table.players.length + ') یکی باشد.');
+    }
+    send({ t: 'setComposition', roles: draft.slice() });
+    compositionDraft = null;
+  });
+  on('compUseServerDefault', () => {
+    compositionDraft = null;
+    send({ t: 'setComposition', clear: true });
+  });
+  $('rb').querySelectorAll('[data-role-add]').forEach((b) => {
+    b.onclick = () => {
+      compositionDraft = getCompositionDraft();
+      compositionDraft.push(b.dataset.roleAdd);
+      renderRoom();
+    };
+    b.oncontextmenu = (e) => {
+      e.preventDefault();
+      compositionDraft = getCompositionDraft();
+      const i = compositionDraft.lastIndexOf(b.dataset.roleAdd);
+      if (i >= 0) compositionDraft.splice(i, 1);
+      renderRoom();
+    };
+  });
   $('rb').querySelectorAll('[data-wake]').forEach((b) => { b.onclick = () => send({ t: 'wake', role: b.dataset.wake }); });
   $('rb').querySelectorAll('[data-target]').forEach((b) => { b.onclick = () => send({ t: 'target', playerId: b.dataset.target }); });
   $('rb').querySelectorAll('[data-vote]').forEach((b) => { b.onclick = () => send({ t: 'vote', playerId: b.dataset.vote }); });
@@ -464,8 +885,21 @@ $('jb').onclick = () => {
   if (!name) return toast('نام میز را بنویس.');
   send({ t: 'join', name });
 };
+$('jbSpec').onclick = () => {
+  if (!nameOk()) return;
+  const name = $('jt').value.trim();
+  if (!name) return toast('نام میز را بنویس.');
+  send({ t: 'spectate', name });
+};
 $('jt').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('jb').click(); });
 $('bk').onclick = () => send({ t: 'leave' });
+$('sfxBtn').onclick = () => {
+  sfxOn = !sfxOn;
+  try { localStorage.setItem('mf_sfx', sfxOn ? '1' : '0'); } catch (e) {}
+  syncSfxBtn();
+  if (sfxOn) playSfx('day');
+};
+syncSfxBtn();
 $('copyName').onclick = async () => {
   try {
     await navigator.clipboard.writeText(table ? table.name : '');
@@ -474,31 +908,119 @@ $('copyName').onclick = async () => {
     toast('نام میز: ' + (table ? table.name : ''));
   }
 };
+$('copyInvite').onclick = async () => {
+  if (!table) return;
+  const link = inviteUrl(table.name);
+  try {
+    await navigator.clipboard.writeText(link);
+    toast('لینک دعوت کپی شد.');
+  } catch (e) {
+    toast(link);
+  }
+};
 
 function flush(peer) {
   (peer.q || []).forEach((c) => peer.pc.addIceCandidate(c).catch(() => {}));
   peer.q = [];
 }
 
-async function mediaOn() {
+function stopMicMeter() {
+  if (micRaf) cancelAnimationFrame(micRaf);
+  micRaf = 0;
+  if (micMeter) {
+    try { micMeter.ctx.close(); } catch (e) {}
+    micMeter = null;
+  }
+}
+
+function startMicMeter() {
+  stopMicMeter();
+  if (!media || !media.getAudioTracks().length) return;
   try {
-    media = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true },
-      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 360 } }
-    });
-  } catch (e) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ctx.createMediaStreamSource(media);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    micMeter = { ctx, analyser, data };
+    const tick = () => {
+      if (!micMeter) return;
+      micMeter.analyser.getByteFrequencyData(micMeter.data);
+      let sum = 0;
+      for (let i = 0; i < micMeter.data.length; i++) sum += micMeter.data[i];
+      const avg = sum / micMeter.data.length;
+      const el = $('micLevel');
+      if (el) el.style.width = Math.min(100, Math.round(avg * 1.8)) + '%';
+      micRaf = requestAnimationFrame(tick);
+    };
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    tick();
+  } catch (e) {}
+}
+
+function mediaSecure() {
+  return window.isSecureContext || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+}
+
+function mediaErrorText(err) {
+  const name = (err && err.name) || '';
+  if (!mediaSecure()) {
+    return 'مرورگر روی آدرس http دوربین/میکروفون را مسدود می‌کند. لینک https تانل Cloudflare را باز کنید (نه IP محلی).';
+  }
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'اجازهٔ دوربین/میکروفون داده نشد. روی قفل کنار آدرس سایت، اجازه را Allow کنید و دوباره بزنید.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'دوربین یا میکروفون روی این دستگاه پیدا نشد.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'دوربین/میکروفون توسط برنامهٔ دیگری اشغال است. آن را ببند و دوباره امتحان کن.';
+  }
+  return 'دسترسی به میکروفون یا دوربین ممکن نشد: ' + (name || 'خطای ناشناخته');
+}
+
+async function mediaOn() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast(mediaSecure() ? 'این مرورگر از وب‌کم پشتیبانی نمی‌کند.' : mediaErrorText({ name: 'SecurityError' }));
+    return;
+  }
+  if (!mediaSecure()) {
+    toast(mediaErrorText({ name: 'SecurityError' }));
+    return;
+  }
+  const attempts = [
+    { audio: true, video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
+    { audio: true, video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } } },
+    { audio: true, video: true },
+    { audio: true, video: false }
+  ];
+  let lastErr = null;
+  for (const constraints of attempts) {
     try {
-      media = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
-      wantCam = false;
-      toast('دوربین در دسترس نبود؛ فقط صدا وصل شد.');
+      media = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!constraints.video || !media.getVideoTracks().length) wantCam = false;
+      media.getVideoTracks().forEach((t) => {
+        try { t.contentHint = 'motion'; } catch (e) {}
+        try { t.applyConstraints({ width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 } }); } catch (e) {}
+      });
+      break;
     } catch (err) {
-      toast('دسترسی به میکروفون یا دوربین ممکن نشد. روی https یا localhost باز کنید.');
-      return;
+      lastErr = err;
+      media = null;
     }
   }
+  if (!media) {
+    toast(mediaErrorText(lastErr));
+    return;
+  }
+  wantMic = true;
   inCall = true;
   publishMedia();
+  startMicMeter();
+  startRelay();
   send({ t: 'sig', data: { f: me.id, k: 'h' } });
+  toast('وارد تماس شدی. تصویر خودت باید دیده شود؛ بقیه هم باید همین دکمه را بزنند.');
   if (table) {
     renderRoom();
     renderStage();
@@ -507,10 +1029,17 @@ async function mediaOn() {
 }
 
 function mediaOff() {
+  stopMicMeter();
+  stopRelay();
   for (const id in peers) {
-    peers[id].pc.close();
+    try { peers[id].pc.close(); } catch (e) {}
+    if (peers[id].au) peers[id].au.remove();
   }
   peers = {};
+  Object.keys(remoteAudio).forEach((id) => {
+    try { remoteAudio[id].pause(); } catch (e) {}
+    delete remoteAudio[id];
+  });
   if (media) media.getTracks().forEach((t) => t.stop());
   media = null;
   inCall = false;
@@ -521,20 +1050,188 @@ function mediaOff() {
   }
 }
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const s = String(reader.result || '');
+      resolve(s.includes(',') ? s.split(',')[1] : s);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+function peerHasLiveVideo(peer) {
+  if (!peer || !peer.stream) return false;
+  const live = peer.stream.getVideoTracks().some((t) => t.readyState === 'live' && !t.muted);
+  const ok = peer.pc && (peer.pc.connectionState === 'connected' || peer.pc.iceConnectionState === 'connected' || peer.pc.iceConnectionState === 'completed');
+  return !!(live && ok);
+}
+
+function allPeersWebRtcReady() {
+  const list = Object.values(peers);
+  if (!list.length) return false;
+  return list.every((p) => p.pc && (p.pc.connectionState === 'connected' || p.pc.iceConnectionState === 'connected' || p.pc.iceConnectionState === 'completed'));
+}
+
+function startRelay() {
+  stopRelay();
+  if (!media || !inCall) return;
+  const audioTracks = media.getAudioTracks();
+  if (audioTracks.length) {
+    const audioStream = new MediaStream(audioTracks);
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+    try {
+      relayRecorder = mime ? new MediaRecorder(audioStream, { mimeType: mime, audioBitsPerSecond: 24000 }) : new MediaRecorder(audioStream);
+      relayRecorder.ondataavailable = async (ev) => {
+        if (!inCall || !wantMic || !ev.data || !ev.data.size) return;
+        if (allPeersWebRtcReady()) return;
+        const policy = table && table.media ? table.media : { canSpeak: true };
+        if (policy.canSpeak === false) return;
+        if (ws && ws.readyState === 1 && ws.bufferedAmount > 200000) return;
+        try {
+          const data = await blobToBase64(ev.data);
+          if (data) send({ t: 'av', kind: 'audio', mime: ev.data.type || mime || 'audio/webm', data });
+        } catch (e) {}
+      };
+      relayRecorder.start(180);
+    } catch (e) {
+      toast('ضبط صدا برای ارسال ممکن نشد.');
+    }
+  }
+  relayCanvas = document.createElement('canvas');
+  relayCanvas.width = 128;
+  relayCanvas.height = 96;
+  const ctx = relayCanvas.getContext('2d', { alpha: false, desynchronized: true });
+  let videoBusy = false;
+  let lastVideoSent = 0;
+  const tickVideo = () => {
+    if (!inCall) return;
+    relayVideoTimer = requestAnimationFrame(tickVideo);
+    if (!wantCam || !media || videoBusy) return;
+    const now = performance.now();
+    if (now - lastVideoSent < 55) return;
+    if (allPeersWebRtcReady()) return;
+    if (ws && ws.readyState === 1 && ws.bufferedAmount > 160000) return;
+    const policy = table && table.media ? table.media : { canShow: true };
+    if (policy.canShow === false) return;
+    const vtrack = media.getVideoTracks()[0];
+    if (!vtrack || !vtrack.enabled || vtrack.readyState !== 'live') return;
+    const videoEl = document.querySelector(`[data-pid="${CSS.escape(me.id)}"] video`);
+    if (!videoEl || !videoEl.videoWidth) return;
+    videoBusy = true;
+    try {
+      ctx.drawImage(videoEl, 0, 0, relayCanvas.width, relayCanvas.height);
+      relayCanvas.toBlob(async (blob) => {
+        try {
+          if (!blob || !inCall) return;
+          const data = await blobToBase64(blob);
+          if (data) {
+            send({ t: 'av', kind: 'video', mime: 'image/jpeg', data });
+            lastVideoSent = performance.now();
+          }
+        } catch (e) {}
+        finally { videoBusy = false; }
+      }, 'image/jpeg', 0.34);
+    } catch (e) {
+      videoBusy = false;
+    }
+  };
+  relayVideoTimer = requestAnimationFrame(tickVideo);
+}
+
+function stopRelay() {
+  if (relayRecorder) {
+    try { if (relayRecorder.state !== 'inactive') relayRecorder.stop(); } catch (e) {}
+    relayRecorder = null;
+  }
+  if (relayVideoTimer) {
+    cancelAnimationFrame(relayVideoTimer);
+    relayVideoTimer = 0;
+  }
+}
+
+function onRelayPacket(msg) {
+  if (!msg || !msg.from || !msg.data || msg.from === me.id) return;
+  if (!table || !table.media) return;
+  if (msg.kind === 'video') {
+    if (!table.media.see[msg.from]) return;
+    // اگر WebRTC زنده است، اسلاید JPEG را روی ویدیو نگذار — همان کندی قبلی بود
+    if (peerHasLiveVideo(peers[msg.from])) return;
+    const tile = document.querySelector(`[data-pid="${CSS.escape(msg.from)}"]`);
+    if (!tile) return;
+    const img = tile.querySelector('.relay-cam');
+    const video = tile.querySelector('video');
+    if (!img) return;
+    img.src = 'data:image/jpeg;base64,' + msg.data;
+    img.dataset.hasFrame = '1';
+    img.style.display = 'block';
+    if (video) video.style.display = 'none';
+    return;
+  }
+  if (msg.kind === 'audio') {
+    if (!table.media.hear[msg.from]) return;
+    const bin = atob(msg.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: msg.mime || 'audio/webm' });
+    const url = URL.createObjectURL(blob);
+    let player = remoteAudio[msg.from];
+    if (!player) {
+      player = new Audio();
+      player.autoplay = true;
+      remoteAudio[msg.from] = player;
+    }
+    const prev = player.src;
+    player.onended = () => URL.revokeObjectURL(url);
+    player.src = url;
+    player.play().catch(() => {});
+    if (prev && prev.startsWith('blob:')) setTimeout(() => URL.revokeObjectURL(prev), 2000);
+  }
+}
+
 function makePeer(id) {
   if (peers[id]) return peers[id];
-  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-  const peer = { pc, stream: new MediaStream(), q: [] };
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+  const au = document.createElement('audio');
+  au.autoplay = true;
+  au.playsInline = true;
+  document.body.appendChild(au);
+  const peer = { pc, stream: new MediaStream(), au, q: [] };
   if (media) media.getTracks().forEach((t) => pc.addTrack(t, media));
+  try {
+    const tx = pc.getTransceivers().find((x) => x.sender && x.sender.track && x.sender.track.kind === 'video');
+    if (tx && tx.sender && tx.sender.setParameters) {
+      const params = tx.sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = 280000;
+      params.encodings[0].maxFramerate = 18;
+      tx.sender.setParameters(params).catch(() => {});
+    }
+  } catch (e) {}
   pc.ontrack = (e) => {
-    e.streams[0].getTracks().forEach((t) => {
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    stream.getTracks().forEach((t) => {
       if (!peer.stream.getTracks().includes(t)) peer.stream.addTrack(t);
     });
+    au.srcObject = peer.stream;
+    au.play().catch(() => {});
     renderStage();
     applyMedia();
   };
   pc.onicecandidate = (e) => {
     if (e.candidate) send({ t: 'sig', data: { f: me.id, t: id, k: 'i', d: e.candidate.toJSON() } });
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') toast('اتصال صوت با یک نفر برقرار شد.');
+    if (pc.connectionState === 'failed') {
+      pc.restartIce();
+      send({ t: 'sig', data: { f: me.id, t: id, k: 'h' } });
+    }
+    if (table) renderRoom();
   };
   return (peers[id] = peer);
 }
@@ -542,7 +1239,8 @@ function makePeer(id) {
 async function onSignal(x) {
   if (!inCall || !media || !x || x.f === me.id || (x.t && x.t !== me.id)) return;
   if (x.k === 'h' && peers[x.f]) {
-    peers[x.f].pc.close();
+    try { peers[x.f].pc.close(); } catch (e) {}
+    if (peers[x.f].au) peers[x.f].au.remove();
     delete peers[x.f];
   }
   const peer = makePeer(x.f);
@@ -550,7 +1248,7 @@ async function onSignal(x) {
   try {
     if (x.k === 'h') {
       if (me.id < x.f) {
-        await pc.setLocalDescription(await pc.createOffer());
+        await pc.setLocalDescription(await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true }));
         send({ t: 'sig', data: { f: me.id, t: x.f, k: 'o', d: pc.localDescription.toJSON() } });
       } else if (!x.t) send({ t: 'sig', data: { f: me.id, t: x.f, k: 'h' } });
     } else if (x.k === 'o') {
@@ -569,30 +1267,45 @@ async function onSignal(x) {
 
 function applyMedia() {
   if (!table) return;
-  const policy = table.media || { canSpeak: false, hear: {}, see: {} };
-  const speak = !!(inCall && wantMic && policy.canSpeak);
-  const show = !!(inCall && wantCam && policy.canShow);
+  const policy = table.media || { canSpeak: true, canShow: true, hear: {}, see: {} };
   if (media) {
-    media.getAudioTracks().forEach((t) => { t.enabled = speak; });
-    media.getVideoTracks().forEach((t) => { t.enabled = show; });
+    media.getAudioTracks().forEach((t) => { t.enabled = !!(inCall && wantMic && policy.canSpeak !== false); });
+    media.getVideoTracks().forEach((t) => { t.enabled = !!(inCall && wantCam && policy.canShow !== false); });
   }
   for (const id in peers) {
-    const audio = peers[id].stream.getAudioTracks();
     const hear = !!policy.hear[id];
-    audio.forEach((t) => { t.enabled = hear; });
     const tile = document.querySelector(`[data-pid="${CSS.escape(id)}"] video`);
-    if (tile) tile.muted = !hear;
+    if (tile) {
+      tile.muted = !hear;
+      tile.volume = hear ? 1 : 0;
+    }
+    if (peers[id].au) {
+      peers[id].au.muted = !hear;
+      peers[id].au.volume = hear ? 1 : 0;
+      if (hear) peers[id].au.play().catch(() => {});
+    }
   }
 }
 
 clearInterval(tickTimer);
 tickTimer = setInterval(() => {
-  if (!table || !table.floor) return;
-  const left = remainMs();
-  const a = $('speechTimer');
-  const b = $('speechTimer2');
-  if (a) a.textContent = fmtTime(left);
-  if (b) b.textContent = fmtTime(left);
+  if (!table) return;
+  const now = Date.now();
+  if (table.floor) {
+    const left = remainMs();
+    const a = $('speechTimer');
+    const b = $('speechTimer2');
+    if (a) a.textContent = fmtTime(left);
+    if (b) b.textContent = fmtTime(left);
+  }
+  if (table.poll && table.poll.endsAt) {
+    const el = $('pollTimer');
+    if (el) el.textContent = fmtLeft(table.poll.endsAt, now);
+  }
+  if (table.defense && table.defense.endsAt) {
+    const el = $('defenseTimer');
+    if (el) el.textContent = fmtLeft(table.defense.endsAt, now);
+  }
   applyMedia();
 }, 400);
 
